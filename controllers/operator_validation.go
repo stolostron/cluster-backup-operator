@@ -1,0 +1,637 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the License governing permissions and limitations
+under the License.
+*/
+
+package controllers
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	v1beta1 "github.com/stolostron/cluster-backup-operator/api/v1beta1"
+	veleroapi "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+const (
+	operatorInventorySchemaVersion      = "1"
+	operatorRestorePhaseLabel           = "cluster.open-cluster-management.io/restore-phase"
+	operatorRestorePhaseValidationValue = "operator-validation"
+	operatorListProbeNameSuffix         = "operator-list"
+
+	msgOperatorsNotValidatedNoList = "operators not validated — no operator list in backup"
+	msgOperatorValidationBypassed  = "operator validation skipped because spec.ignoreOpValidation is true"
+	msgRestoringOperatorList       = "restoring operator list from credentials backup before hub restore"
+)
+
+var (
+	subscriptionGVR = schema.GroupVersionResource{
+		Group:    "operators.coreos.com",
+		Version:  "v1alpha1",
+		Resource: "subscriptions",
+	}
+	csvGVR = schema.GroupVersionResource{
+		Group:    "operators.coreos.com",
+		Version:  "v1alpha1",
+		Resource: "clusterserviceversions",
+	}
+	crdGVR = schema.GroupVersionResource{
+		Group:    "apiextensions.k8s.io",
+		Version:  "v1",
+		Resource: "customresourcedefinitions",
+	}
+
+	// openshift* operator installs to inventory; other openshift-* are CVO/platform.
+	allowedOpenShiftOperatorNamespaces = map[string]struct{}{
+		"openshift-operators":                 {},
+		"openshift-gitops":                    {},
+		"openshift-cert-manager-operator":     {},
+		"open-cluster-management":             {},
+		"open-cluster-management-backup":      {},
+		"open-cluster-management-agent-addon": {},
+		"ocm":                                 {},
+		"multicluster-engine":                 {},
+	}
+)
+
+// hubOperatorRecord is one user/add-on OLM operator captured for DR validation.
+type hubOperatorRecord struct {
+	Package   string   `json:"package"   yaml:"package"`
+	Namespace string   `json:"namespace" yaml:"namespace"`
+	Channel   string   `json:"channel"   yaml:"channel"`
+	CSV       string   `json:"csv"       yaml:"csv"`
+	CRDs      []string `json:"crds"      yaml:"crds"`
+}
+
+func namespaceEligibleForOperatorInventory(ns string) bool {
+	if ns == "kube-system" || ns == "openshift" {
+		return false
+	}
+	if strings.HasPrefix(ns, "openshift-") {
+		_, ok := allowedOpenShiftOperatorNamespaces[ns]
+		return ok
+	}
+	return true
+}
+
+func updateRequiredOperatorsConfigMap(
+	ctx context.Context,
+	c client.Client,
+	dyn dynamic.Interface,
+	backupNS string,
+) error {
+	logger := log.FromContext(ctx)
+
+	operators, err := collectInstalledHubOperators(ctx, c, dyn)
+	if err != nil {
+		logger.Error(err, "unable to list OLM subscriptions for operator inventory; keeping prior ConfigMap if any")
+		return nil // fail open on backup — do not block schedules
+	}
+
+	operatorsYAML, err := yaml.Marshal(operators)
+	if err != nil {
+		return err
+	}
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      v1beta1.HubRequiredOperatorsConfigMapName,
+			Namespace: backupNS,
+			Labels: map[string]string{
+				backupCredsClusterLabel: v1beta1.HubRequiredOperatorsBackupLabelValue,
+			},
+		},
+		Data: map[string]string{
+			"schemaVersion": operatorInventorySchemaVersion,
+			"operators":     string(operatorsYAML),
+		},
+	}
+
+	existing := &corev1.ConfigMap{}
+	err = c.Get(ctx, types.NamespacedName{Name: cm.Name, Namespace: cm.Namespace}, existing)
+	if k8serr.IsNotFound(err) {
+		return c.Create(ctx, cm)
+	}
+	if err != nil {
+		return err
+	}
+	existing.Data = cm.Data
+	existing.Labels = cm.Labels
+	return c.Update(ctx, existing)
+}
+
+func collectInstalledHubOperators(
+	ctx context.Context,
+	c client.Client,
+	dyn dynamic.Interface,
+) ([]hubOperatorRecord, error) {
+	if dyn == nil {
+		return nil, fmt.Errorf("dynamic client is required")
+	}
+
+	nsList := &corev1.NamespaceList{}
+	if err := c.List(ctx, nsList); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{})
+	records := make([]hubOperatorRecord, 0)
+
+	for i := range nsList.Items {
+		ns := nsList.Items[i].Name
+		if !namespaceEligibleForOperatorInventory(ns) {
+			continue
+		}
+		subList, err := dyn.Resource(subscriptionGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if k8serr.IsForbidden(err) || metaIsNoMatch(err) {
+				return records, nil
+			}
+			return nil, err
+		}
+		for j := range subList.Items {
+			rec, ok := subscriptionToRecord(ctx, dyn, &subList.Items[j])
+			if !ok {
+				continue
+			}
+			key := rec.Package + "/" + rec.Namespace
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			records = append(records, rec)
+		}
+	}
+	return records, nil
+}
+
+func metaIsNoMatch(err error) bool {
+	return strings.Contains(err.Error(), "no matches for kind") ||
+		strings.Contains(err.Error(), "the server could not find the requested resource")
+}
+
+func subscriptionToRecord(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	sub *unstructured.Unstructured,
+) (hubOperatorRecord, bool) {
+	pkg, _, _ := unstructured.NestedString(sub.Object, "spec", "name")
+	if pkg == "" {
+		return hubOperatorRecord{}, false
+	}
+	channel, _, _ := unstructured.NestedString(sub.Object, "spec", "channel")
+	csvName, _, _ := unstructured.NestedString(sub.Object, "status", "currentCSV")
+	if csvName == "" {
+		csvName, _, _ = unstructured.NestedString(sub.Object, "status", "installedCSV")
+	}
+	if csvName == "" {
+		return hubOperatorRecord{}, false
+	}
+
+	ns := sub.GetNamespace()
+	csv, err := dyn.Resource(csvGVR).Namespace(ns).Get(ctx, csvName, metav1.GetOptions{})
+	if err != nil {
+		return hubOperatorRecord{}, false
+	}
+	phase, _, _ := unstructured.NestedString(csv.Object, "status", "phase")
+	if phase != "" && phase != "Succeeded" {
+		return hubOperatorRecord{}, false
+	}
+
+	crds := csvOwnedCRDNames(csv)
+	return hubOperatorRecord{
+		Package:   pkg,
+		Namespace: ns,
+		Channel:   channel,
+		CSV:       csvName,
+		CRDs:      crds,
+	}, true
+}
+
+func csvOwnedCRDNames(csv *unstructured.Unstructured) []string {
+	owned, found, _ := unstructured.NestedSlice(csv.Object, "spec", "customresourcedefinitions", "owned")
+	if !found {
+		return nil
+	}
+	out := make([]string, 0, len(owned))
+	for i := range owned {
+		m, ok := owned[i].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		name, _, _ := unstructured.NestedString(m, "name")
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func parseOperatorInventoryConfigMap(cm *corev1.ConfigMap) ([]hubOperatorRecord, string, error) {
+	if cm == nil || cm.Data == nil {
+		return nil, "", fmt.Errorf("empty configmap")
+	}
+	schema := cm.Data["schemaVersion"]
+	if schema != operatorInventorySchemaVersion {
+		return nil, schema, fmt.Errorf("unsupported operator inventory schemaVersion %q", schema)
+	}
+	raw := cm.Data["operators"]
+	if strings.TrimSpace(raw) == "" || raw == "[]" || raw == "null" {
+		return []hubOperatorRecord{}, schema, nil
+	}
+	var records []hubOperatorRecord
+	if err := yaml.Unmarshal([]byte(raw), &records); err != nil {
+		return nil, schema, err
+	}
+	return records, schema, nil
+}
+
+func isOperatorValidationVeleroRestore(vr *veleroapi.Restore) bool {
+	if vr == nil || vr.Labels == nil {
+		return false
+	}
+	return vr.Labels[operatorRestorePhaseLabel] == operatorRestorePhaseValidationValue
+}
+
+func operatorValidationAllowsHubRestore(restore *v1beta1.Restore) bool {
+	if restore.Spec.IgnoreOpValidation {
+		return true
+	}
+	st := restore.Status.OperatorValidation
+	if st == nil {
+		return false
+	}
+	switch st.State {
+	case v1beta1.OperatorValidationPassed,
+		v1beta1.OperatorValidationSkipped,
+		v1beta1.OperatorValidationBypassed:
+		return true
+	default:
+		return false
+	}
+}
+
+func ensureOperatorValidationBypassed(restore *v1beta1.Restore) {
+	if !restore.Spec.IgnoreOpValidation {
+		return
+	}
+	if restore.Status.OperatorValidation != nil &&
+		restore.Status.OperatorValidation.State == v1beta1.OperatorValidationBypassed {
+		return
+	}
+	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{
+		State:   v1beta1.OperatorValidationBypassed,
+		Message: msgOperatorValidationBypassed,
+	}
+	restore.Status.LastMessage = msgOperatorValidationBypassed
+	appendRestoreStatusMessage(restore, msgOperatorValidationBypassed)
+}
+
+func appendRestoreStatusMessage(restore *v1beta1.Restore, msg string) {
+	for i := range restore.Status.Messages {
+		if restore.Status.Messages[i] == msg {
+			return
+		}
+	}
+	restore.Status.Messages = append(restore.Status.Messages, msg)
+}
+
+func (r *RestoreReconciler) reconcileOperatorValidation(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+) (ctrl.Result, bool, error) {
+	if restore.Spec.IgnoreOpValidation {
+		ensureOperatorValidationBypassed(restore)
+		return ctrl.Result{}, true, nil
+	}
+
+	cm := &corev1.ConfigMap{}
+	cmErr := r.Get(ctx, types.NamespacedName{
+		Name:      v1beta1.HubRequiredOperatorsConfigMapName,
+		Namespace: restore.Namespace,
+	}, cm)
+
+	credBackup := latestBackupStr
+	if restore.Spec.VeleroCredentialsBackupName != nil {
+		credBackup = strings.TrimSpace(strings.ToLower(*restore.Spec.VeleroCredentialsBackupName))
+	}
+
+	if credBackup == skipRestoreStr {
+		if cmErr == nil {
+			return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		}
+		if k8serr.IsNotFound(cmErr) {
+			setOperatorValidationSkipped(restore, "operators not validated — credentials backup skipped and no operator list on the cluster")
+			return ctrl.Result{}, true, nil
+		}
+		return ctrl.Result{}, false, cmErr
+	}
+
+	if cmErr == nil {
+		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+	}
+	if !k8serr.IsNotFound(cmErr) {
+		return ctrl.Result{}, false, cmErr
+	}
+
+	// ConfigMap not on cluster — run probe Velero restore from credentials backup.
+	return r.reconcileOperatorListProbe(ctx, restore, credBackup)
+}
+
+func setOperatorValidationSkipped(restore *v1beta1.Restore, msg string) {
+	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{
+		State:   v1beta1.OperatorValidationSkipped,
+		Message: msg,
+	}
+	restore.Status.LastMessage = msg
+	appendRestoreStatusMessage(restore, msg)
+}
+
+func (r *RestoreReconciler) reconcileOperatorListProbe(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	credBackupSpec string,
+) (ctrl.Result, bool, error) {
+	veleroBackups := &veleroapi.BackupList{}
+	if err := r.List(ctx, veleroBackups, client.InNamespace(restore.Namespace)); err != nil {
+		return ctrl.Result{}, false, err
+	}
+	credName, _, err := getVeleroBackupName(
+		ctx, r.Client, restore.Namespace, Credentials, credBackupSpec, veleroBackups,
+	)
+	if err != nil {
+		updateRestoreStatus(log.FromContext(ctx), v1beta1.RestorePhaseError,
+			fmt.Sprintf("cannot resolve credentials backup for operator validation: %v", err), restore)
+		return ctrl.Result{RequeueAfter: failureInterval}, false, nil
+	}
+
+	probeName := getValidKsRestoreName(restore.Name, operatorListProbeNameSuffix+"-"+credName)
+	restore.Status.VeleroOperatorListRestoreName = probeName
+
+	var existing veleroapi.Restore
+	getErr := r.Get(ctx, types.NamespacedName{Name: probeName, Namespace: restore.Namespace}, &existing)
+	if getErr != nil && !k8serr.IsNotFound(getErr) {
+		return ctrl.Result{}, false, getErr
+	}
+	if k8serr.IsNotFound(getErr) {
+		if err := r.createOperatorListVeleroRestore(ctx, restore, probeName, credName); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		setOperatorValidationPending(restore, credName, msgRestoringOperatorList)
+		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
+	}
+
+	phase := existing.Status.Phase
+	if phase == "" {
+		phase = veleroapi.RestorePhaseNew
+	}
+	switch phase {
+	case veleroapi.RestorePhaseNew, veleroapi.RestorePhaseInProgress:
+		setOperatorValidationState(restore, v1beta1.OperatorValidationRestoringList, credName, msgRestoringOperatorList, nil)
+		restore.Status.LastMessage = msgRestoringOperatorList
+		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
+	case veleroapi.RestorePhaseFailed, veleroapi.RestorePhaseFailedValidation:
+		msg := fmt.Sprintf("operator list restore %s failed", probeName)
+		updateRestoreStatus(log.FromContext(ctx), v1beta1.RestorePhaseError, msg, restore)
+		return ctrl.Result{RequeueAfter: failureInterval}, false, nil
+	case veleroapi.RestorePhaseCompleted, veleroapi.RestorePhasePartiallyFailed:
+		cm := &corev1.ConfigMap{}
+		if err := r.Get(ctx, types.NamespacedName{
+			Name:      v1beta1.HubRequiredOperatorsConfigMapName,
+			Namespace: restore.Namespace,
+		}, cm); err != nil {
+			if k8serr.IsNotFound(err) {
+				setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
+				return ctrl.Result{}, true, nil
+			}
+			return ctrl.Result{}, false, err
+		}
+		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+	default:
+		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
+	}
+}
+
+func (r *RestoreReconciler) createOperatorListVeleroRestore(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	name, backupName string,
+) error {
+	restorePVs := false
+	labelKey := backupCredsClusterLabel
+	labelVal := v1beta1.HubRequiredOperatorsBackupLabelValue
+	veleroRestore := &veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: restore.Namespace,
+			Labels: map[string]string{
+				operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+			},
+		},
+		Spec: veleroapi.RestoreSpec{
+			BackupName:         backupName,
+			IncludedNamespaces: []string{restore.Namespace},
+			IncludedResources:  []string{"configmaps"},
+			LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{labelKey: labelVal},
+			},
+			ExistingResourcePolicy: veleroapi.PolicyTypeUpdate,
+			RestorePVs:             &restorePVs,
+		},
+	}
+	if err := ctrl.SetControllerReference(restore, veleroRestore, r.Scheme); err != nil {
+		return err
+	}
+	return r.Create(ctx, veleroRestore)
+}
+
+func setOperatorValidationPending(restore *v1beta1.Restore, backupName, msg string) {
+	setOperatorValidationState(restore, v1beta1.OperatorValidationPending, backupName, msg, nil)
+}
+
+func setOperatorValidationState(
+	restore *v1beta1.Restore,
+	state v1beta1.OperatorValidationState,
+	backupName, msg string,
+	missing []string,
+) {
+	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{
+		State:            state,
+		BackupName:       backupName,
+		Message:          msg,
+		MissingOperators: missing,
+	}
+}
+
+func (r *RestoreReconciler) validateOperatorsFromConfigMap(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	cm *corev1.ConfigMap,
+) (ctrl.Result, bool, error) {
+	records, schema, err := parseOperatorInventoryConfigMap(cm)
+	if err != nil {
+		msg := fmt.Sprintf("invalid operator inventory ConfigMap: %v", err)
+		failOperatorValidation(restore, msg, nil)
+		return operatorValidationFailureResult(restore), false, nil
+	}
+	if schema != operatorInventorySchemaVersion {
+		msg := fmt.Sprintf("unsupported operator inventory schemaVersion %q", schema)
+		failOperatorValidation(restore, msg, nil)
+		return operatorValidationFailureResult(restore), false, nil
+	}
+	if len(records) == 0 {
+		setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
+		return ctrl.Result{}, true, nil
+	}
+
+	missing, err := findMissingHubOperators(ctx, r.DynamicClient, records)
+	if err != nil {
+		return ctrl.Result{}, false, err
+	}
+	if len(missing) == 0 {
+		backupName := "n/a"
+		if restore.Status.OperatorValidation != nil && restore.Status.OperatorValidation.BackupName != "" {
+			backupName = restore.Status.OperatorValidation.BackupName
+		}
+		msg := fmt.Sprintf("operator validation passed (%d operators checked)", len(records))
+		setOperatorValidationState(restore, v1beta1.OperatorValidationPassed, backupName, msg, nil)
+		restore.Status.LastMessage = msg
+		appendRestoreStatusMessage(restore, msg)
+		return ctrl.Result{}, true, nil
+	}
+
+	msg := "required operators missing on this cluster: " + strings.Join(missing, "; ")
+	failOperatorValidation(restore, msg, missing)
+	return operatorValidationFailureResult(restore), false, nil
+}
+
+func failOperatorValidation(restore *v1beta1.Restore, msg string, missing []string) {
+	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, "", msg, missing)
+	restore.Status.LastMessage = msg
+	appendRestoreStatusMessage(restore, msg)
+	if restore.IsPhaseEnabled() {
+		restore.Status.Phase = v1beta1.RestorePhaseEnabledError
+	} else {
+		restore.Status.Phase = v1beta1.RestorePhaseError
+	}
+}
+
+func operatorValidationFailureResult(restore *v1beta1.Restore) ctrl.Result {
+	return ctrl.Result{RequeueAfter: failureInterval}
+}
+
+func findMissingHubOperators(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	records []hubOperatorRecord,
+) ([]string, error) {
+	missing := make([]string, 0)
+	for i := range records {
+		rec := records[i]
+		id := fmt.Sprintf("%s (namespace %s)", rec.Package, rec.Namespace)
+		csvOK, csvErr := csvSucceededInNamespace(ctx, dyn, rec.Namespace, rec.CSV, rec.Package)
+		if csvErr != nil {
+			return nil, csvErr
+		}
+		if !csvOK {
+			missing = append(missing, id+": CSV not Succeeded")
+			continue
+		}
+		for j := range rec.CRDs {
+			ok, crdErr := crdEstablished(ctx, dyn, rec.CRDs[j])
+			if crdErr != nil {
+				return nil, crdErr
+			}
+			if !ok {
+				missing = append(missing, id+": CRD "+rec.CRDs[j]+" not established")
+				break
+			}
+		}
+	}
+	return missing, nil
+}
+
+func csvSucceededInNamespace(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	namespace, csvName, pkg string,
+) (bool, error) {
+	if csvName != "" {
+		csv, err := dyn.Resource(csvGVR).Namespace(namespace).Get(ctx, csvName, metav1.GetOptions{})
+		if err == nil {
+			phase, _, _ := unstructured.NestedString(csv.Object, "status", "phase")
+			return phase == "" || phase == "Succeeded", nil
+		}
+		if !k8serr.IsNotFound(err) {
+			return false, err
+		}
+	}
+	// AllNamespaces installs may copy CSV to openshift-operators
+	list, err := dyn.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		specName, _, _ := unstructured.NestedString(item.Object, "spec", "displayName")
+		if strings.Contains(specName, pkg) || strings.Contains(item.GetName(), pkg) {
+			phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+			if phase == "" || phase == "Succeeded" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func crdEstablished(ctx context.Context, dyn dynamic.Interface, crdName string) (bool, error) {
+	if dyn == nil {
+		return false, fmt.Errorf("dynamic client is required")
+	}
+	crd, err := dyn.Resource(crdGVR).Get(ctx, crdName, metav1.GetOptions{})
+	if err != nil {
+		if k8serr.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	conditions, found, _ := unstructured.NestedSlice(crd.Object, "status", "conditions")
+	if !found {
+		return true, nil
+	}
+	for i := range conditions {
+		cond, ok := conditions[i].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		ctype, _, _ := unstructured.NestedString(cond, "type")
+		cstatus, _, _ := unstructured.NestedString(cond, "status")
+		if ctype == "Established" && cstatus == "True" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
