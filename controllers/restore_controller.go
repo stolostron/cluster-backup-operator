@@ -102,6 +102,10 @@ type RestoreReconciler struct {
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=velero.io,resources=backupstoragelocations,verbs=get;list;watch
 //+kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests,verbs=create;list;watch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=subscriptions,verbs=get;list
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=get;list
+//+kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -255,6 +259,23 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			setRestorePhase(&veleroRestoreList, restore)
 		}
 		return ctrl.Result{}, r.Client.Status().Update(ctx, restore)
+	}
+
+	if restore.Spec.IgnoreOpValidation {
+		ensureOperatorValidationBypassed(restore)
+	}
+
+	if !operatorValidationAllowsHubRestore(restore) {
+		opResult, proceed, opErr := r.reconcileOperatorValidation(ctx, restore)
+		if opErr != nil {
+			return ctrl.Result{}, opErr
+		}
+		if statusErr := r.Client.Status().Update(ctx, restore); statusErr != nil {
+			return ctrl.Result{}, errors.Wrap(statusErr, "unable to update restore operator validation status")
+		}
+		if !proceed {
+			return opResult, nil
+		}
 	}
 
 	if restore.Spec.CleanupBeforeRestore != v1beta1.CleanupTypeNone &&

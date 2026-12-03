@@ -247,10 +247,17 @@ func getLatestVeleroRestores(
 		currentRestoreNames[restore.Status.VeleroCredentialsRestoreName] = true
 	}
 
-	// If no current restores are tracked yet, return all restores
+	// If no current restores are tracked yet, return all restores except the operator-list probe
 	// (this happens during initial restore creation)
 	if len(currentRestoreNames) == 0 {
-		return veleroRestoreList.Items
+		latestRestores := make([]veleroapi.Restore, 0, len(veleroRestoreList.Items))
+		for i := range veleroRestoreList.Items {
+			if isOperatorValidationVeleroRestore(&veleroRestoreList.Items[i]) {
+				continue
+			}
+			latestRestores = append(latestRestores, veleroRestoreList.Items[i])
+		}
+		return latestRestores
 	}
 
 	// Build a set of base restore names (without -active suffix) to catch related restores
@@ -266,6 +273,9 @@ func getLatestVeleroRestores(
 	// Filter to include restores that are currently tracked OR match a base name
 	latestRestores := make([]veleroapi.Restore, 0, len(veleroRestoreList.Items))
 	for _, veleroRestore := range veleroRestoreList.Items {
+		if isOperatorValidationVeleroRestore(&veleroRestore) {
+			continue
+		}
 		restoreName := veleroRestore.Name
 		baseNameWithoutActive := strings.TrimSuffix(restoreName, "-active")
 		if currentRestoreNames[restoreName] || baseRestoreNames[baseNameWithoutActive] {
