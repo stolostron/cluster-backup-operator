@@ -49,6 +49,8 @@ spec:
 | `veleroCredentialsBackupName`      | string    | Name of the Velero backup for credentials. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `veleroManagedClustersBackupName`  | string    | Name of the Velero backup for managed clusters. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `veleroResourcesBackupName`        | string    | Name of the Velero backup for resources. Values: `latest`, `skip`, or a specific backup name. **Required.** |
+| `ignoreOpValidation`               | boolean   | If true, skip required-operator preflight before creating Velero restores. Default: false. |
+| `veleroGenericResourcesBackupName` | string    | Name of the Velero backup for generic resources. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 
 ---
 
@@ -64,6 +66,8 @@ spec:
 | `veleroGenericResourcesRestoreName`| string    | Name of the Velero restore for generic resources. |
 | `veleroManagedClustersRestoreName` | string    | Name of the Velero restore for managed clusters. |
 | `veleroResourcesRestoreName`       | string    | Name of the Velero restore for resources. |
+| `veleroOperatorListRestoreName`    | string    | Velero restore used to fetch `acm-dr-required-operators` from the credentials backup. |
+| `operatorValidation`               | object    | Preflight outcome: `state` (`Passed`, `Failed`, `Skipped`, `Bypassed`, `Pending`, `RestoringList`), `message`, `missingOperators`, `backupName`. |
 
 ---
 

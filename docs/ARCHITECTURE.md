@@ -111,10 +111,15 @@ cluster.open-cluster-management.io/backup: ""
 ### RestoreReconciler
 
 1. Reconcile loop triggered by `Restore` CR changes; requeues every 1 minute until finished.
-2. Calls `getVeleroRestoreName` to derive the Velero Restore name (`<restore-name>-<backup-name>`).
-3. If the Velero Restore CR does not exist: sets `spec.backupName` and creates it.
-4. If the Velero Restore CR exists: reads phase and updates `Restore.Status`.
-5. When restore reaches a terminal phase (`Completed`, `Failed`, `PartiallyFailed`, `FailedValidation`), stops requeuing.
+2. After storage validation, runs **operator validation** (`controllers/operator_validation.go`): load `acm-dr-required-operators` from the cluster or from a probe Velero restore of the credentials backup (configmaps only). Checks OLM CSV `Succeeded` and CRD `Established` for each recorded operator unless `spec.ignoreOpValidation` is set.
+3. Calls `getVeleroRestoreName` to derive the Velero Restore name (`<restore-name>-<backup-name>`).
+4. If the Velero Restore CR does not exist: sets `spec.backupName` and creates it.
+5. If the Velero Restore CR exists: reads phase and updates `Restore.Status`. Probe restores for operator validation are excluded from aggregated phase.
+6. When restore reaches a terminal phase (`Completed`, `Failed`, `PartiallyFailed`, `FailedValidation`), stops requeuing.
+
+### BackupScheduleReconciler (operator inventory)
+
+During `prepareForBackup`, the schedule reconciler updates ConfigMap `acm-dr-required-operators` with OLM subscriptions (excluding most platform `openshift-*` namespaces). The ConfigMap is labeled `cluster.open-cluster-management.io/backup: acm-dr-operators` so it is included in the credentials Velero schedule only.
 
 ---
 

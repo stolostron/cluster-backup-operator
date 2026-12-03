@@ -757,7 +757,9 @@ The passive hubs restore this data, except for the managed clusters activation d
 
 ### Disaster recovery
 
-When the primary hub goes down, one of the passive hubs is chosen by the admin to take over the managed clusters. In the image below, the admin decides to use Hub N as the new primary hub. These are the steps taken to have Hub N become a primary hub: 
+Before you run an ACM `Restore` on a passive hub, install the same additional OLM operators that the primary hub used (for example Global Hub, Crunchy PostgreSQL, or other add-ons). On each credentials backup cycle the operator refreshes ConfigMap `acm-dr-required-operators` in the backup namespace with the list of user-installed operators (package, namespace, channel, CSV, and owned CRDs). When a `Restore` starts, the controller validates that each listed operator has a `Succeeded` CSV and established CRDs on the restore hub, or restores that ConfigMap from the credentials backup first. If validation fails, the `Restore` stays in `Error` (or `EnabledWithErrors` in sync mode) until you install the missing operators or set `spec.ignoreOpValidation: true` to bypass the check.
+
+When the primary hub goes down, one of the passive hubs is chosen by the admin to take over the managed clusters. In the image below, the admin decides to use Hub N as the new primary hub. These are the steps taken to have Hub N become a primary hub:
 1. Hub N restores the [Managed Cluster activation data](#managed-clusters-activation-data). At this point, the managed clusters connect with Hub N.
 2. The admin starts a backup on the new primary Hub N, by creating a `BackupSchedule.cluster.open-cluster-management.io` resource and storing the backups at the same storage location as the initial primary hub. All other passive hubs will now restore [passive data](#passive-data) using the backup data created by the new primary hub, unaware that the primary hub has changed. Hub N behaves now as the primary hub, managing clusters and backing up data.
 
