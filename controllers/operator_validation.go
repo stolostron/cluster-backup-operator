@@ -697,19 +697,19 @@ func csvSucceededInNamespace(
 		}
 	}
 	// AllNamespaces installs may copy the CSV to openshift-operators under the same
-	// name; match by the OLM "<package>.v<version>" CSV naming convention rather
-	// than displayName/name substring, so e.g. package "widget" cannot be satisfied
-	// by an unrelated "widget-helper.v2" CSV.
-	list, err := dyn.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
+	// name but a CSV's own name follows no fixed convention relative to its package
+	// name (e.g. package redhat-oadp-operator ships CSV oadp-operator.vX.Y.Z), so a
+	// name-based guess is unreliable. OLM labels every CSV with
+	// "operators.coreos.com/<package>.<namespace>" for each namespace it operates
+	// in, which is the authoritative package identity to match on instead.
+	list, err := dyn.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: fmt.Sprintf("operators.coreos.com/%s.%s", pkg, namespace),
+	})
 	if err != nil {
 		return false, err
 	}
 	for i := range list.Items {
-		item := &list.Items[i]
-		if !strings.HasPrefix(item.GetName(), pkg+".") {
-			continue
-		}
-		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+		phase, _, _ := unstructured.NestedString(list.Items[i].Object, "status", "phase")
 		if phase == "Succeeded" {
 			return true, nil
 		}

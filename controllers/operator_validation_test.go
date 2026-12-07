@@ -583,16 +583,23 @@ func Test_csvSucceededInNamespace_fallback(t *testing.T) {
 		}
 	})
 
-	t.Run("matches by CSV name prefix when the recorded CSV name is gone", func(t *testing.T) {
+	t.Run("matches by the OLM package/namespace label when the recorded CSV name is gone", func(t *testing.T) {
+		// A CSV's own name follows no fixed convention relative to its package name
+		// (e.g. package redhat-oadp-operator ships CSV oadp-operator.vX.Y.Z), so the
+		// fallback must match on OLM's package/namespace label, not the CSV name.
 		csv := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": "operators.coreos.com/v1alpha1",
 			"kind":       "ClusterServiceVersion",
-			"metadata":   map[string]interface{}{"name": "crunchy-postgres.v5.6.0", "namespace": "openshift-operators"},
-			"spec":       map[string]interface{}{"displayName": "Crunchy Postgres for Kubernetes"},
-			"status":     map[string]interface{}{"phase": "Succeeded"},
+			"metadata": map[string]interface{}{
+				"name":      "oadp-operator.v1.5.0",
+				"namespace": "openshift-operators",
+				"labels":    map[string]interface{}{"operators.coreos.com/redhat-oadp-operator.openshift-operators": ""},
+			},
+			"spec":   map[string]interface{}{"displayName": "OADP Operator"},
+			"status": map[string]interface{}{"phase": "Succeeded"},
 		}}
 		dyn := newOLMDynamicClient(csv)
-		ok, err := csvSucceededInNamespace(ctx, dyn, "openshift-operators", "crunchy-postgres.v5.6.1", "crunchy-postgres")
+		ok, err := csvSucceededInNamespace(ctx, dyn, "openshift-operators", "oadp-operator.v1.4.0", "redhat-oadp-operator")
 		if err != nil || !ok {
 			t.Fatalf("ok=%v err=%v", ok, err)
 		}
@@ -614,9 +621,11 @@ func Test_csvSucceededInNamespace_fallbackIdentityMatch(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("an unrelated CSV sharing a name prefix is not matched by identity", func(t *testing.T) {
+	t.Run("a CSV without the matching OLM package/namespace label is not matched by identity", func(t *testing.T) {
 		// package "widget" must not be satisfied by an unrelated "widget-helper.v2"
-		// CSV just because its name contains "widget" as a substring.
+		// CSV just because its name contains "widget" as a substring; it carries no
+		// "operators.coreos.com/widget.<namespace>" label, so the label-based lookup
+		// must not match it.
 		csv := newOLMCSV("widget-helper.v2", "openshift-operators")
 		dyn := newOLMDynamicClient(csv)
 		ok, err := csvSucceededInNamespace(ctx, dyn, "openshift-operators", "widget.v1", "widget")
@@ -650,7 +659,11 @@ func Test_csvSucceededInNamespace_requiresExplicitSucceeded(t *testing.T) {
 		csv := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": "operators.coreos.com/v1alpha1",
 			"kind":       "ClusterServiceVersion",
-			"metadata":   map[string]interface{}{"name": "my-op.v2", "namespace": "ns"},
+			"metadata": map[string]interface{}{
+				"name":      "my-op.v2",
+				"namespace": "ns",
+				"labels":    map[string]interface{}{"operators.coreos.com/my-op.ns": ""},
+			},
 		}}
 		dyn := newOLMDynamicClient(csv)
 		ok, err := csvSucceededInNamespace(ctx, dyn, "ns", "my-op.v1", "my-op")
