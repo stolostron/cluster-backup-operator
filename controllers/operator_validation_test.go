@@ -1192,35 +1192,6 @@ func Test_reconcileOperatorListProbe_phaseTransitions_completed(t *testing.T) {
 	ctx := context.Background()
 	backup, probeName, newRestore := probePhaseFixture()
 
-	t.Run("Completed with no ConfigMap skips validation", func(t *testing.T) {
-		probe := &veleroapi.Restore{
-			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
-			Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseCompleted},
-		}
-		restore := newRestore()
-		r := newSyncReconciler(t, restore, backup, probe)
-
-		_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
-		if err != nil || !proceed {
-			t.Fatalf("proceed=%v err=%v", proceed, err)
-		}
-		if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
-			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
-		}
-		if restore.Status.OperatorValidation.BackupName != "acm-credentials-schedule-20260101000000" {
-			t.Fatalf("expected the resolved backup name to be recorded on skip, got %+v", restore.Status.OperatorValidation)
-		}
-
-		// A later reconcile against the same backup must short-circuit instead of
-		// re-probing, which requires reconcileOperatorListProbe's same-backup check
-		// to see this BackupName.
-		res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
-		if err != nil || !proceed || res.RequeueAfter != 0 {
-			t.Fatalf("expected an already-skipped same backup to short-circuit, got proceed=%v err=%v res=%+v",
-				proceed, err, res)
-		}
-	})
-
 	t.Run("PartiallyFailed with a valid ConfigMap validates", func(t *testing.T) {
 		probe := &veleroapi.Restore{
 			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
@@ -1241,6 +1212,90 @@ func Test_reconcileOperatorListProbe_phaseTransitions_completed(t *testing.T) {
 			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
 		}
 	})
+}
+
+// Test_reconcileOperatorListProbe_completedSkipShortCircuits is split out from
+// Test_reconcileOperatorListProbe_phaseTransitions_completed to stay under the funlen limit.
+func Test_reconcileOperatorListProbe_completedSkipShortCircuits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+
+	probe := &veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+		Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseCompleted},
+	}
+	restore := newRestore()
+	r := newSyncReconciler(t, restore, backup, probe)
+
+	_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || !proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
+		t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+	}
+	if restore.Status.OperatorValidation.BackupName != "acm-credentials-schedule-20260101000000" {
+		t.Fatalf("expected the resolved backup name to be recorded on skip, got %+v", restore.Status.OperatorValidation)
+	}
+
+	// A later reconcile against the same backup must short-circuit instead of
+	// re-probing, which requires reconcileOperatorListProbe's same-backup check to see
+	// this BackupName. Proven here by failing any further Restore Get: the short-circuit
+	// returns before reconcileOperatorListProbe ever fetches the probe restore again, so
+	// a non-short-circuited call would hit this error.
+	noMoreProbeGets := newInterceptedSyncReconciler(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+		) error {
+			if _, ok := obj.(*veleroapi.Restore); ok {
+				return errors.New("unexpected Restore Get: the same-backup short-circuit should have skipped it")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}, restore, backup)
+
+	res, proceed, err := noMoreProbeGets.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || !proceed || res.RequeueAfter != 0 {
+		t.Fatalf("expected an already-skipped same backup to short-circuit, got proceed=%v err=%v res=%+v",
+			proceed, err, res)
+	}
+}
+
+// Test_reconcileOperatorListProbe_completedPassRecordsBackupName is split out from
+// Test_reconcileOperatorListProbe_phaseTransitions_completed to stay under the funlen limit.
+func Test_reconcileOperatorListProbe_completedPassRecordsBackupName(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+
+	probe := &veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+		Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseCompleted},
+	}
+	crdName := "postgresclusters.postgres-operator.crunchydata.com"
+	cm := operatorInventoryConfigMap(`- package: crunchy-postgres
+  namespace: backup-ns
+  csv: crunchy.v1
+  crds:
+    - ` + crdName)
+	cm.Name = v1beta1.HubRequiredOperatorsConfigMapName
+	cm.Namespace = "backup-ns"
+	csv := newOLMCSV("crunchy.v1", "backup-ns", crdName)
+	crd := newEstablishedCRD(crdName)
+	restore := newRestore()
+	r := newSyncReconciler(t, restore, backup, probe, cm)
+	r.DynamicClient = newOLMDynamicClient(csv, crd)
+
+	_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || !proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPassed ||
+		restore.Status.OperatorValidation.BackupName != "acm-credentials-schedule-20260101000000" {
+		t.Fatalf("expected a Passed validation recording the probed backup name, got %+v",
+			restore.Status.OperatorValidation)
+	}
 }
 
 func newInterceptedSyncReconciler(t *testing.T, funcs interceptor.Funcs, objects ...client.Object) *RestoreReconciler {

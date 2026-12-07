@@ -324,7 +324,7 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 
 		if mustwait {
-			restore.Status.Phase = v1beta1.RestorePhaseStarted
+			restore.Status.Phase = phaseAfterWait(restore)
 			restore.Status.LastMessage = waitmsg
 			if updErr := r.Client.Status().Update(ctx, restore); updErr != nil {
 				return ctrl.Result{}, errors.Wrap(updErr, waitmsg)
@@ -667,6 +667,19 @@ func mainVeleroRestoreCount(veleroRestoreList veleroapi.RestoreList) int {
 		}
 	}
 	return count
+}
+
+// phaseAfterWait returns the Restore phase to record when Reconcile must wait and retry
+// (e.g. for a PVC, or for operator validation to catch up to a newer backup) before
+// creating any Velero restores this cycle. An already-Enabled sync restore must stay
+// Enabled: IsPhaseEnabled() gates whether the next reconcile still treats it as an
+// ongoing sync, and downgrading it to Started would stall the restore for an extra
+// cycle even once the wait condition clears.
+func phaseAfterWait(restore *v1beta1.Restore) v1beta1.RestorePhase {
+	if restore.IsPhaseEnabled() {
+		return restore.Status.Phase
+	}
+	return v1beta1.RestorePhaseStarted
 }
 
 // areTrackedRestoresMissing checks if any tracked Velero restore is missing from the cluster

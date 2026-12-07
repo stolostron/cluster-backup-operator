@@ -1111,6 +1111,33 @@ func Test_mainVeleroRestoreCount(t *testing.T) {
 	}
 }
 
+// Test_phaseAfterWait guards against downgrading an already-Enabled sync restore to
+// Started while Reconcile waits and retries (e.g. for operator validation to catch up to
+// a newer backup): IsPhaseEnabled() gates whether the next reconcile still treats the
+// restore as an ongoing sync, so losing it would stall sync restores for an extra cycle.
+func Test_phaseAfterWait(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		phase v1beta1.RestorePhase
+		want  v1beta1.RestorePhase
+	}{
+		{"Enabled stays Enabled", v1beta1.RestorePhaseEnabled, v1beta1.RestorePhaseEnabled},
+		{"EnabledError stays EnabledError", v1beta1.RestorePhaseEnabledError, v1beta1.RestorePhaseEnabledError},
+		{"empty phase becomes Started", "", v1beta1.RestorePhaseStarted},
+		{"Started stays Started", v1beta1.RestorePhaseStarted, v1beta1.RestorePhaseStarted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := &v1beta1.Restore{Status: v1beta1.RestoreStatus{Phase: tc.phase}}
+			if got := phaseAfterWait(restore); got != tc.want {
+				t.Fatalf("phaseAfterWait(%q) = %q, want %q", tc.phase, got, tc.want)
+			}
+		})
+	}
+}
+
 func Test_setRestorePhase(t *testing.T) {
 	skipRestore := "skip"
 	latestBackupStr := "latest"
