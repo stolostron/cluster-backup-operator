@@ -1080,6 +1080,64 @@ func Test_getLatestVeleroRestores(t *testing.T) {
 // restores progress through appropriate states (started, running, finished)
 // while triggering cleanup operations at the right times and handling
 // sync operations correctly.
+// Test_mainVeleroRestoreCount verifies that operator-validation probe restores
+// (see isOperatorValidationVeleroRestore) are excluded from the count Reconcile
+// uses to decide whether to initialize data restores - a probe restore being
+// owned by the ACM Restore must not make Reconcile think data restores already
+// exist.
+func Test_mainVeleroRestoreCount(t *testing.T) {
+	t.Parallel()
+
+	probe := veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "r1-operator-list-probe",
+			Labels: map[string]string{
+				operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+			},
+		},
+	}
+	mainRestore := veleroapi.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1-creds-restore"}}
+
+	if got := mainVeleroRestoreCount(veleroapi.RestoreList{}); got != 0 {
+		t.Fatalf("empty list: got %d, want 0", got)
+	}
+	if got := mainVeleroRestoreCount(veleroapi.RestoreList{Items: []veleroapi.Restore{probe}}); got != 0 {
+		t.Fatalf("probe-only list: got %d, want 0", got)
+	}
+	if got := mainVeleroRestoreCount(
+		veleroapi.RestoreList{Items: []veleroapi.Restore{probe, mainRestore}},
+	); got != 1 {
+		t.Fatalf("probe+main list: got %d, want 1", got)
+	}
+}
+
+// Test_phaseAfterWait guards against downgrading an already-Enabled sync restore to
+// Started while Reconcile waits and retries (e.g. for operator validation to catch up to
+// a newer backup): IsPhaseEnabled() gates whether the next reconcile still treats the
+// restore as an ongoing sync, so losing it would stall sync restores for an extra cycle.
+func Test_phaseAfterWait(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		phase v1beta1.RestorePhase
+		want  v1beta1.RestorePhase
+	}{
+		{"Enabled stays Enabled", v1beta1.RestorePhaseEnabled, v1beta1.RestorePhaseEnabled},
+		{"EnabledError stays EnabledError", v1beta1.RestorePhaseEnabledError, v1beta1.RestorePhaseEnabledError},
+		{"empty phase becomes Started", "", v1beta1.RestorePhaseStarted},
+		{"Started stays Started", v1beta1.RestorePhaseStarted, v1beta1.RestorePhaseStarted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := &v1beta1.Restore{Status: v1beta1.RestoreStatus{Phase: tc.phase}}
+			if got := phaseAfterWait(restore); got != tc.want {
+				t.Fatalf("phaseAfterWait(%q) = %q, want %q", tc.phase, got, tc.want)
+			}
+		})
+	}
+}
+
 func Test_setRestorePhase(t *testing.T) {
 	skipRestore := "skip"
 	latestBackupStr := "latest"
@@ -1337,6 +1395,74 @@ func Test_setRestorePhase(t *testing.T) {
 				},
 			},
 			wantPhase:            v1beta1.RestorePhaseFinishedWithErrors,
+			wantCleanupOnEnabled: false,
+		},
+		{
+			// Operator-validation probe restores (see isOperatorValidationVeleroRestore)
+			// are owned by the ACM Restore too, so they can be the only item in
+			// restoreList before any data restore is created. A restore whose only
+			// owned Velero Restore is a probe has not actually run yet.
+			name: "Restore list has only an operator-validation probe, NOT skip all, return Started",
+			args: args{
+				restore: createACMRestore("Restore", "velero-ns").
+					syncRestoreWithNewBackups(false).
+					cleanupBeforeRestore(v1beta1.CleanupTypeNone).
+					veleroManagedClustersBackupName(skipRestore).
+					veleroCredentialsBackupName(latestBackupStr).
+					veleroResourcesBackupName(latestBackupStr).
+					phase(v1beta1.RestorePhaseRunning).object,
+
+				restoreList: &veleroapi.RestoreList{
+					Items: []veleroapi.Restore{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      "r1-operator-list-probe",
+								Namespace: "velero-ns",
+								Labels: map[string]string{
+									operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+								},
+							},
+							Spec: veleroapi.RestoreSpec{BackupName: "backup-1"},
+							Status: veleroapi.RestoreStatus{
+								Phase: veleroapi.RestorePhaseCompleted,
+							},
+						},
+					},
+				},
+			},
+			wantPhase:            v1beta1.RestorePhaseStarted,
+			wantCleanupOnEnabled: false,
+		},
+		{
+			name: "Restore list has only an operator-validation probe AND skip all, return Finished",
+			args: args{
+				restore: createACMRestore("Restore", "velero-ns").
+					syncRestoreWithNewBackups(false).
+					cleanupBeforeRestore(v1beta1.CleanupTypeNone).
+					veleroManagedClustersBackupName(skipRestore).
+					veleroCredentialsBackupName(skipRestore).
+					veleroResourcesBackupName(skipRestore).
+					phase(v1beta1.RestorePhaseRunning).object,
+
+				restoreList: &veleroapi.RestoreList{
+					Items: []veleroapi.Restore{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      "r1-operator-list-probe",
+								Namespace: "velero-ns",
+								Labels: map[string]string{
+									operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+								},
+							},
+							Spec: veleroapi.RestoreSpec{BackupName: "backup-1"},
+							Status: veleroapi.RestoreStatus{
+								Phase: veleroapi.RestorePhaseCompleted,
+							},
+						},
+					},
+				},
+			},
+			wantPhase:            v1beta1.RestorePhaseFinished,
 			wantCleanupOnEnabled: false,
 		},
 	}
@@ -5666,7 +5792,9 @@ func Test_initVeleroRestores_allVeleroCreateAlreadyExists_returnsFourthTrue(t *t
 
 // Test_initVeleroRestores_sync_trackedRestoresNotMissing_returnsFourthTrue covers the sync path that
 // returns early when no new backups are available, managed clusters are not in the "latest-only"
-// activation sub-path, and no tracked Velero restore name is missing from the cluster.
+// activation sub-path, and no tracked Velero restore name is missing from the cluster. A prior restore
+// cycle must actually have happened (tracked restore names set) for this early exit to apply: see
+// Test_initVeleroRestores_sync_noPriorRestoreCycle_fallsThroughToFullRestore for the fresh-restore case.
 func Test_initVeleroRestores_sync_trackedRestoresNotMissing_returnsFourthTrue(t *testing.T) {
 	ctx := context.Background()
 	ns := "default"
@@ -5675,6 +5803,8 @@ func Test_initVeleroRestores_sync_trackedRestoresNotMissing_returnsFourthTrue(t 
 		veleroManagedClustersBackupName(skipRestoreStr).
 		veleroCredentialsBackupName(latestBackupStr).
 		veleroResourcesBackupName(latestBackupStr).
+		veleroCredentialsRestoreName("creds-restore").
+		veleroResourcesRestoreName("resources-restore").
 		phase(v1beta1.RestorePhaseStarted).
 		object
 
@@ -5700,8 +5830,13 @@ func Test_initVeleroRestores_sync_trackedRestoresNotMissing_returnsFourthTrue(t 
 		Recorder: events.NewFakeRecorder(10),
 	}
 
-	emptyVelero := veleroapi.RestoreList{}
-	mustWait, waitMsg, err, noNewVeleroRestore := r.initVeleroRestores(ctx, acm, true, &emptyVelero)
+	trackedVelero := veleroapi.RestoreList{
+		Items: []veleroapi.Restore{
+			{ObjectMeta: metav1.ObjectMeta{Name: "creds-restore"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "resources-restore"}},
+		},
+	}
+	mustWait, waitMsg, err, noNewVeleroRestore := r.initVeleroRestores(ctx, acm, true, &trackedVelero)
 	if err != nil {
 		t.Fatalf("initVeleroRestores: %v", err)
 	}
@@ -5710,5 +5845,63 @@ func Test_initVeleroRestores_sync_trackedRestoresNotMissing_returnsFourthTrue(t 
 	}
 	if !noNewVeleroRestore {
 		t.Fatalf("want noNewVeleroRestore true for sync early exit (tracked not missing), got false")
+	}
+}
+
+// Test_initVeleroRestores_sync_noPriorRestoreCycle_fallsThroughToFullRestore covers the fix for a bug where
+// a restore that had never actually completed a restore cycle - but whose phase was already
+// Enabled/EnabledWithErrors because failOperatorValidation sets that phase on the very first validation
+// failure, before any data is restored - was treated as an ongoing sync and could silently no-op via
+// areTrackedRestoresMissing's vacuous "nothing tracked, so nothing is missing" result. With no tracked
+// restore name set, this must fall through to the normal restore-creation path instead of early-exiting.
+func Test_initVeleroRestores_sync_noPriorRestoreCycle_fallsThroughToFullRestore(t *testing.T) {
+	ctx := context.Background()
+	ns := "default"
+	ts := "20240101120000"
+	clusterLbl := map[string]string{
+		BackupVeleroLabel:          "aa",
+		BackupScheduleClusterLabel: "cls",
+	}
+	cred := *createBackup("acm-credentials-schedule-"+ts, ns).labels(clusterLbl).object
+	res := *createBackup("acm-resources-schedule-"+ts, ns).labels(clusterLbl).object
+	gen := *createBackup("acm-resources-generic-schedule-"+ts, ns).labels(clusterLbl).object
+
+	acm := createACMRestore("restore-sync-no-prior-cycle", ns).
+		syncRestoreWithNewBackups(true).
+		veleroManagedClustersBackupName(skipRestoreStr).
+		veleroCredentialsBackupName(latestBackupStr).
+		veleroResourcesBackupName(latestBackupStr).
+		phase(v1beta1.RestorePhaseEnabledError).
+		object
+
+	scheme := runtime.NewScheme()
+	if err := v1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := veleroapi.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	base := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(acm, &cred, &res, &gen).
+		Build()
+
+	r := &RestoreReconciler{
+		Client:   base,
+		Scheme:   scheme,
+		Recorder: events.NewFakeRecorder(10),
+	}
+
+	emptyVelero := veleroapi.RestoreList{}
+	_, _, err, noNewVeleroRestore := r.initVeleroRestores(ctx, acm, true, &emptyVelero)
+	if err != nil {
+		t.Fatalf("initVeleroRestores: %v", err)
+	}
+	if noNewVeleroRestore {
+		t.Fatalf("want noNewVeleroRestore false: a restore with no prior restore cycle must not silently no-op")
 	}
 }
