@@ -368,10 +368,12 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 
 	if credBackup == skipRestoreStr {
 		if cmErr == nil {
-			return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+			return r.validateOperatorsFromConfigMap(ctx, restore, existingOperatorValidationBackupName(restore), cm)
 		}
 		if k8serr.IsNotFound(cmErr) {
-			setOperatorValidationSkipped(restore, msgOperatorsNotValidatedCredsSkipped)
+			setOperatorValidationSkipped(
+				restore, existingOperatorValidationBackupName(restore), msgOperatorsNotValidatedCredsSkipped,
+			)
 			return ctrl.Result{}, true, nil
 		}
 		return operatorValidationError(
@@ -380,7 +382,7 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 	}
 
 	if cmErr == nil {
-		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		return r.validateOperatorsFromConfigMap(ctx, restore, existingOperatorValidationBackupName(restore), cm)
 	}
 	if !k8serr.IsNotFound(cmErr) {
 		return operatorValidationError(
@@ -423,11 +425,11 @@ func operatorValidationError(
 	return ctrl.Result{RequeueAfter: failureInterval}, false, nil
 }
 
-func setOperatorValidationSkipped(restore *v1beta1.Restore, msg string) {
-	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{
-		State:   v1beta1.OperatorValidationSkipped,
-		Message: msg,
-	}
+// setOperatorValidationSkipped records a Skipped validation result against backupName
+// (if known), so sync-mode's same-backup short-circuit recognizes this backup was
+// already resolved to "skipped" and doesn't needlessly re-probe it every reconcile.
+func setOperatorValidationSkipped(restore *v1beta1.Restore, backupName, msg string) {
+	setOperatorValidationState(restore, v1beta1.OperatorValidationSkipped, backupName, msg, nil)
 	restore.Status.LastMessage = msg
 	appendRestoreStatusMessage(restore, msg)
 }
@@ -532,12 +534,12 @@ func (r *RestoreReconciler) resolveOperatorListProbePhase(
 			Namespace: restore.Namespace,
 		}, cm); err != nil {
 			if k8serr.IsNotFound(err) {
-				setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
+				setOperatorValidationSkipped(restore, credName, msgOperatorsNotValidatedNoList)
 				return ctrl.Result{}, true, nil
 			}
 			return operatorValidationError(ctx, restore, actionReadRequiredOperatorsConfigMap, credName, err)
 		}
-		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		return r.validateOperatorsFromConfigMap(ctx, restore, credName, cm)
 	default:
 		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
 	}
@@ -597,10 +599,9 @@ func setOperatorValidationState(
 func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 	ctx context.Context,
 	restore *v1beta1.Restore,
+	backupName string,
 	cm *corev1.ConfigMap,
 ) (ctrl.Result, bool, error) {
-	backupName := existingOperatorValidationBackupName(restore)
-
 	records, schema, err := parseOperatorInventoryConfigMap(cm)
 	if err != nil {
 		msg := fmt.Sprintf("invalid operator inventory ConfigMap: %v", err)
@@ -613,7 +614,7 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 		return operatorValidationFailureResult(), false, nil
 	}
 	if len(records) == 0 {
-		setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
+		setOperatorValidationSkipped(restore, backupName, msgOperatorsNotValidatedNoList)
 		return ctrl.Result{}, true, nil
 	}
 

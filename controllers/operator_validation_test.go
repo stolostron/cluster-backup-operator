@@ -819,7 +819,7 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
   csv: crunchy.v1
   crds:
     - postgresclusters.postgres-operator.crunchydata.com`)
-		_, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		_, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "creds-backup-1", cm)
 		if err != nil || !proceed || restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPassed {
 			t.Fatalf("proceed=%v err=%v st=%+v", proceed, err, restore.Status.OperatorValidation)
 		}
@@ -830,7 +830,7 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
 	t.Run("skip empty inventory", func(t *testing.T) {
 		restore := &v1beta1.Restore{}
 		cm := operatorInventoryConfigMap("[]")
-		_, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		_, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "", cm)
 		if err != nil || !proceed || restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
 			t.Fatalf("proceed=%v err=%v st=%+v", proceed, err, restore.Status.OperatorValidation)
 		}
@@ -840,7 +840,7 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
 		cm := operatorInventoryConfigMap(`- package: crunchy-postgres
   namespace: backup-ns
   csv: absent.v1`)
-		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "", cm)
 		if err != nil || proceed {
 			t.Fatalf("proceed=%v err=%v", proceed, err)
 		}
@@ -863,7 +863,7 @@ func Test_validateOperatorsFromConfigMap_malformedContent(t *testing.T) {
 	t.Run("invalid YAML fails validation", func(t *testing.T) {
 		restore := &v1beta1.Restore{}
 		cm := operatorInventoryConfigMap("{{")
-		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "", cm)
 		if err != nil || proceed {
 			t.Fatalf("proceed=%v err=%v", proceed, err)
 		}
@@ -879,7 +879,7 @@ func Test_validateOperatorsFromConfigMap_malformedContent(t *testing.T) {
 	t.Run("unsupported schema version fails validation", func(t *testing.T) {
 		restore := &v1beta1.Restore{}
 		cm := &corev1.ConfigMap{Data: map[string]string{"schemaVersion": "2", "operators": "[]"}}
-		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "", cm)
 		if err != nil || proceed {
 			t.Fatalf("proceed=%v err=%v", proceed, err)
 		}
@@ -918,7 +918,7 @@ func Test_validateOperatorsFromConfigMap_queryError(t *testing.T) {
   namespace: backup-ns
   csv: crunchy.v1`)
 
-	res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+	res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, "", cm)
 	if err != nil || proceed {
 		t.Fatalf("proceed=%v err=%v", proceed, err)
 	}
@@ -1192,6 +1192,18 @@ func Test_reconcileOperatorListProbe_phaseTransitions_completed(t *testing.T) {
 		}
 		if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
 			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+		}
+		if restore.Status.OperatorValidation.BackupName != "acm-credentials-schedule-20260101000000" {
+			t.Fatalf("expected the resolved backup name to be recorded on skip, got %+v", restore.Status.OperatorValidation)
+		}
+
+		// A later reconcile against the same backup must short-circuit instead of
+		// re-probing, which requires reconcileOperatorListProbe's same-backup check
+		// to see this BackupName.
+		res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+		if err != nil || !proceed || res.RequeueAfter != 0 {
+			t.Fatalf("expected an already-skipped same backup to short-circuit, got proceed=%v err=%v res=%+v",
+				proceed, err, res)
 		}
 	})
 
