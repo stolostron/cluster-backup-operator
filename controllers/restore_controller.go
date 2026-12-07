@@ -761,6 +761,17 @@ func (r *RestoreReconciler) initVeleroRestores(
 		return false, "", nil, false
 	}
 
+	if operatorValidationBackupMismatch(restore, veleroRestoresToCreate) {
+		// A new credentials backup completed between operator validation's own Backup
+		// List and the List retrieveRestoreDetails just did independently - the backup
+		// about to be restored here was never validated. Wait for the next reconcile
+		// instead: sync mode re-validates every cycle (operatorValidationShouldRun), so
+		// it will resolve and validate this newer backup before it is next attempted.
+		waitMsg := "newer credentials backup detected after operator validation; " +
+			"waiting for the next validation cycle"
+		return true, waitMsg, nil, false
+	}
+
 	newVeleroRestoreCreated := false
 	anyVeleroCreateFailed := false
 
