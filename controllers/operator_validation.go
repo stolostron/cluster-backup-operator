@@ -18,6 +18,8 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -109,7 +111,7 @@ func updateRequiredOperatorsConfigMap(
 ) error {
 	logger := log.FromContext(ctx)
 
-	operators, err := collectInstalledHubOperators(ctx, c, dyn)
+	operators, err := collectInstalledHubOperators(ctx, dyn)
 	if err != nil {
 		logger.Error(err, "unable to list OLM subscriptions for operator inventory; keeping prior ConfigMap if any")
 		return nil // fail open on backup — do not block schedules
@@ -149,51 +151,51 @@ func updateRequiredOperatorsConfigMap(
 
 func collectInstalledHubOperators(
 	ctx context.Context,
-	c client.Client,
 	dyn dynamic.Interface,
 ) ([]hubOperatorRecord, error) {
 	if dyn == nil {
 		return nil, fmt.Errorf("dynamic client is required")
 	}
 
-	nsList := &corev1.NamespaceList{}
-	if err := c.List(ctx, nsList); err != nil {
+	// A single cluster-wide List avoids one request per namespace (including every
+	// namespace with no Subscriptions at all, e.g. every managed-cluster namespace).
+	subList, err := dyn.Resource(subscriptionGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if metaIsNoMatch(err) {
+			// Subscription CRD not installed (no OLM on this hub) - an empty
+			// inventory is accurate, not partial.
+			return []hubOperatorRecord{}, nil
+		}
+		// A Forbidden (or any other) error here means operators could not be
+		// observed: returning a partial list as success would let the caller
+		// overwrite a complete prior inventory with incomplete data. Propagate so
+		// updateRequiredOperatorsConfigMap fails open and keeps it.
 		return nil, err
 	}
 
 	seen := make(map[string]struct{})
 	records := make([]hubOperatorRecord, 0)
 
-	for i := range nsList.Items {
-		ns := nsList.Items[i].Name
+	for i := range subList.Items {
+		ns := subList.Items[i].GetNamespace()
 		if !namespaceEligibleForOperatorInventory(ns) {
 			continue
 		}
-		subList, err := dyn.Resource(subscriptionGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+		rec, ok, err := subscriptionToRecord(ctx, dyn, &subList.Items[i])
 		if err != nil {
-			if metaIsNoMatch(err) {
-				// Subscription CRD not installed (no OLM on this hub) - the empty
-				// inventory collected so far is accurate, not partial.
-				return records, nil
-			}
-			// A Forbidden (or any other) error here means this namespace's operators
-			// could not be observed: returning the partial list as success would let
-			// the caller overwrite a complete prior inventory with incomplete data.
-			// Propagate so updateRequiredOperatorsConfigMap fails open and keeps it.
+			// CSV install state could not be observed: a partial inventory would
+			// publish as complete, so fail open and keep the prior ConfigMap.
 			return nil, err
 		}
-		for j := range subList.Items {
-			rec, ok := subscriptionToRecord(ctx, dyn, &subList.Items[j])
-			if !ok {
-				continue
-			}
-			key := rec.Package + "/" + rec.Namespace
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			records = append(records, rec)
+		if !ok {
+			continue
 		}
+		key := rec.Package + "/" + rec.Namespace
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		records = append(records, rec)
 	}
 	return records, nil
 }
@@ -203,14 +205,19 @@ func metaIsNoMatch(err error) bool {
 		strings.Contains(err.Error(), "the server could not find the requested resource")
 }
 
+// subscriptionToRecord resolves a subscription to its installed operator record. The
+// bool return means "no record, but not an error" (e.g. no CSV installed yet); the
+// error return means the CSV's install state could not be observed at all (e.g. a
+// transient or Forbidden Get error), which the caller must treat as a failed
+// collection rather than silently publishing an incomplete inventory as complete.
 func subscriptionToRecord(
 	ctx context.Context,
 	dyn dynamic.Interface,
 	sub *unstructured.Unstructured,
-) (hubOperatorRecord, bool) {
+) (hubOperatorRecord, bool, error) {
 	pkg, _, _ := unstructured.NestedString(sub.Object, "spec", "name")
 	if pkg == "" {
-		return hubOperatorRecord{}, false
+		return hubOperatorRecord{}, false, nil
 	}
 	channel, _, _ := unstructured.NestedString(sub.Object, "spec", "channel")
 	// installedCSV is the version actually running; currentCSV is the newest version
@@ -220,17 +227,20 @@ func subscriptionToRecord(
 		csvName, _, _ = unstructured.NestedString(sub.Object, "status", "currentCSV")
 	}
 	if csvName == "" {
-		return hubOperatorRecord{}, false
+		return hubOperatorRecord{}, false, nil
 	}
 
 	ns := sub.GetNamespace()
 	csv, err := dyn.Resource(csvGVR).Namespace(ns).Get(ctx, csvName, metav1.GetOptions{})
 	if err != nil {
-		return hubOperatorRecord{}, false
+		if k8serr.IsNotFound(err) {
+			return hubOperatorRecord{}, false, nil
+		}
+		return hubOperatorRecord{}, false, err
 	}
 	phase, _, _ := unstructured.NestedString(csv.Object, "status", "phase")
 	if phase != "" && phase != "Succeeded" {
-		return hubOperatorRecord{}, false
+		return hubOperatorRecord{}, false, nil
 	}
 
 	crds := csvOwnedCRDNames(csv)
@@ -240,7 +250,7 @@ func subscriptionToRecord(
 		Channel:   channel,
 		CSV:       csvName,
 		CRDs:      crds,
-	}, true
+	}, true, nil
 }
 
 func csvOwnedCRDNames(csv *unstructured.Unstructured) []string {
@@ -286,6 +296,29 @@ func isOperatorValidationVeleroRestore(vr *veleroapi.Restore) bool {
 		return false
 	}
 	return vr.Labels[operatorRestorePhaseLabel] == operatorRestorePhaseValidationValue
+}
+
+// operatorValidationBackupMismatch reports whether the credentials backup that
+// operator validation approved this reconcile differs from the one
+// veleroRestoresToCreate actually resolved moments later, via an independent Backup
+// List call in retrieveRestoreDetails. A new credentials backup can complete in that
+// window, which would otherwise let initVeleroRestores restore it without ever
+// validating its operators.
+func operatorValidationBackupMismatch(
+	restore *v1beta1.Restore,
+	veleroRestoresToCreate map[ResourceType]*veleroapi.Restore,
+) bool {
+	st := restore.Status.OperatorValidation
+	if st == nil || st.BackupName == "" ||
+		(st.State != v1beta1.OperatorValidationPassed && st.State != v1beta1.OperatorValidationSkipped) {
+		return false
+	}
+	for _, key := range []ResourceType{Credentials, CredentialsActive} {
+		if vr := veleroRestoresToCreate[key]; vr != nil && vr.Spec.BackupName != st.BackupName {
+			return true
+		}
+	}
+	return false
 }
 
 // operatorValidationShouldRun reports whether operator validation must run (or
@@ -356,6 +389,14 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 		// current — instead of trusting whatever ConfigMap happens to already be
 		// on the cluster, which could be stale once a newer backup has landed.
 		if isValidSync, _ := isValidSyncOptions(restore); isValidSync {
+			return r.reconcileOperatorListProbe(ctx, restore, credBackup)
+		}
+		// An explicit, non-latest credentials backup must be validated against that
+		// backup's own inventory, not whatever required-operators ConfigMap happens to
+		// be on the cluster: the ConfigMap carries no record of which backup produced
+		// it, so it could belong to a different backup (e.g. a live inventory refreshed
+		// by BackupSchedule's own reconcile, or a probe run for a different restore).
+		if credBackup != latestBackupStr {
 			return r.reconcileOperatorListProbe(ctx, restore, credBackup)
 		}
 	}
@@ -434,6 +475,26 @@ func setOperatorValidationSkipped(restore *v1beta1.Restore, backupName, msg stri
 	appendRestoreStatusMessage(restore, msg)
 }
 
+// operatorListProbeName derives a deterministic, collision-safe name for the
+// operator-list probe restore of a given credentials backup. The backup identity is
+// encoded as a fixed-length hash suffix so two different (long) credential backup names
+// that would otherwise be truncated to the same prefix by getValidKsRestoreName cannot
+// collide; only the Restore name prefix is shortened if the result would exceed the
+// Kubernetes name length limit.
+func operatorListProbeName(restoreName, credName string) string {
+	const maxNameLen = 252
+	hash := sha256.Sum256([]byte(credName))
+	suffix := "-" + operatorListProbeNameSuffix + "-" + hex.EncodeToString(hash[:])[:12]
+	maxPrefixLen := maxNameLen - len(suffix)
+	if maxPrefixLen < 0 {
+		maxPrefixLen = 0
+	}
+	if len(restoreName) > maxPrefixLen {
+		restoreName = restoreName[:maxPrefixLen]
+	}
+	return restoreName + suffix
+}
+
 func (r *RestoreReconciler) reconcileOperatorListProbe(
 	ctx context.Context,
 	restore *v1beta1.Restore,
@@ -464,7 +525,7 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 		return ctrl.Result{}, true, nil
 	}
 
-	probeName := getValidKsRestoreName(restore.Name, operatorListProbeNameSuffix+"-"+credName)
+	probeName := operatorListProbeName(restore.Name, credName)
 	restore.Status.VeleroOperatorListRestoreName = probeName
 
 	var existing veleroapi.Restore
@@ -525,6 +586,7 @@ func (r *RestoreReconciler) resolveOperatorListProbePhase(
 		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
 	case veleroapi.RestorePhaseFailed, veleroapi.RestorePhaseFailedValidation:
 		msg := fmt.Sprintf("operator list restore %s failed", probeName)
+		setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, credName, msg, nil)
 		updateRestoreStatus(log.FromContext(ctx), v1beta1.RestorePhaseError, msg, restore)
 		return ctrl.Result{RequeueAfter: failureInterval}, false, nil
 	case veleroapi.RestorePhaseCompleted, veleroapi.RestorePhasePartiallyFailed:

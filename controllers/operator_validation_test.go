@@ -318,17 +318,12 @@ func Test_isOperatorValidationVeleroRestore(t *testing.T) {
 func Test_collectInstalledHubOperators(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	nsEligible := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-operators"}}
-	nsSkip := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-ingress"}}
-	k8sClient := createFakeClient(scheme, nsEligible, nsSkip)
 
 	sub := newOLMSubscription("sub1", "openshift-operators", "crunchy-postgres", "crunchy.v1")
 	csv := newOLMCSV("crunchy.v1", "openshift-operators", "postgresclusters.postgres-operator.crunchydata.com")
 	dyn := newOLMDynamicClient(sub, csv)
 
-	records, err := collectInstalledHubOperators(ctx, k8sClient, dyn)
+	records, err := collectInstalledHubOperators(ctx, dyn)
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
@@ -340,12 +335,10 @@ func Test_collectInstalledHubOperators(t *testing.T) {
 func Test_collectInstalledHubOperators_ignoresIneligibleNamespaces(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	nsSkip := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-monitoring"}}
-	k8sClient := createFakeClient(scheme, nsSkip)
-	dyn := newOLMDynamicClient()
-	records, err := collectInstalledHubOperators(ctx, k8sClient, dyn)
+
+	sub := newOLMSubscription("sub1", "openshift-monitoring", "cluster-monitoring", "cluster-monitoring.v1")
+	dyn := newOLMDynamicClient(sub)
+	records, err := collectInstalledHubOperators(ctx, dyn)
 	if err != nil || len(records) != 0 {
 		t.Fatalf("records=%v err=%v", records, err)
 	}
@@ -360,10 +353,6 @@ func Test_collectInstalledHubOperators_ignoresIneligibleNamespaces(t *testing.T)
 func Test_collectInstalledHubOperators_subscriptionListErrors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-operators"}}
-	k8sClient := createFakeClient(scheme, ns)
 
 	t.Run("CRD not installed fails open", func(t *testing.T) {
 		dyn := newOLMDynamicClient()
@@ -374,7 +363,7 @@ func Test_collectInstalledHubOperators_subscriptionListErrors(t *testing.T) {
 		fakeDyn.PrependReactor("list", "subscriptions", func(clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New(`no matches for kind "Subscription" in version "operators.coreos.com/v1alpha1"`)
 		})
-		records, err := collectInstalledHubOperators(ctx, k8sClient, dyn)
+		records, err := collectInstalledHubOperators(ctx, dyn)
 		if err != nil || records == nil {
 			t.Fatalf("expected fail-open empty result, got records=%v err=%v", records, err)
 		}
@@ -398,7 +387,7 @@ func Test_collectInstalledHubOperators_subscriptionListErrors(t *testing.T) {
 			fakeDyn.PrependReactor("list", "subscriptions", func(clienttesting.Action) (bool, runtime.Object, error) {
 				return true, nil, tc.err
 			})
-			if _, err := collectInstalledHubOperators(ctx, k8sClient, dyn); err == nil {
+			if _, err := collectInstalledHubOperators(ctx, dyn); err == nil {
 				t.Fatal("expected error to propagate so the caller fails open and keeps the prior ConfigMap")
 			}
 		})
@@ -414,8 +403,8 @@ func Test_subscriptionToRecord(t *testing.T) {
 			"metadata": map[string]interface{}{"namespace": "ns"},
 			"spec":     map[string]interface{}{},
 		}}
-		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
-			t.Fatal("expected rejection for a subscription with no package name")
+		if _, ok, err := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok || err != nil {
+			t.Fatalf("expected rejection for a subscription with no package name, got ok=%v err=%v", ok, err)
 		}
 	})
 
@@ -427,9 +416,9 @@ func Test_subscriptionToRecord(t *testing.T) {
 			"spec":     map[string]interface{}{"name": "my-op"},
 			"status":   map[string]interface{}{"currentCSV": "my-op.v2"},
 		}}
-		rec, ok := subscriptionToRecord(ctx, dyn, sub)
-		if !ok || rec.CSV != "my-op.v2" {
-			t.Fatalf("ok=%v rec=%+v", ok, rec)
+		rec, ok, err := subscriptionToRecord(ctx, dyn, sub)
+		if !ok || err != nil || rec.CSV != "my-op.v2" {
+			t.Fatalf("ok=%v err=%v rec=%+v", ok, err, rec)
 		}
 	})
 
@@ -446,9 +435,9 @@ func Test_subscriptionToRecord(t *testing.T) {
 				"currentCSV":   "my-op.v2",
 			},
 		}}
-		rec, ok := subscriptionToRecord(ctx, dyn, sub)
-		if !ok || rec.CSV != "my-op.v1" {
-			t.Fatalf("ok=%v rec=%+v", ok, rec)
+		rec, ok, err := subscriptionToRecord(ctx, dyn, sub)
+		if !ok || err != nil || rec.CSV != "my-op.v1" {
+			t.Fatalf("ok=%v err=%v rec=%+v", ok, err, rec)
 		}
 	})
 
@@ -457,8 +446,8 @@ func Test_subscriptionToRecord(t *testing.T) {
 			"metadata": map[string]interface{}{"namespace": "ns"},
 			"spec":     map[string]interface{}{"name": "my-op"},
 		}}
-		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
-			t.Fatal("expected rejection when neither currentCSV nor installedCSV is set")
+		if _, ok, err := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok || err != nil {
+			t.Fatalf("expected rejection when neither currentCSV nor installedCSV is set, got ok=%v err=%v", ok, err)
 		}
 	})
 
@@ -470,14 +459,34 @@ func Test_subscriptionToRecord_csvLookup(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("CSV get error is rejected", func(t *testing.T) {
+	t.Run("CSV not found is rejected without error", func(t *testing.T) {
 		sub := &unstructured.Unstructured{Object: map[string]interface{}{
 			"metadata": map[string]interface{}{"namespace": "ns"},
 			"spec":     map[string]interface{}{"name": "my-op"},
 			"status":   map[string]interface{}{"currentCSV": "missing.v1"},
 		}}
-		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
-			t.Fatal("expected rejection when the CSV cannot be fetched")
+		if _, ok, err := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok || err != nil {
+			t.Fatalf("expected rejection with no error when the CSV is absent, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("CSV get error other than not-found propagates", func(t *testing.T) {
+		errDyn, ok := newOLMDynamicClient().(*dynamicfake.FakeDynamicClient)
+		if !ok {
+			t.Fatal("expected *dynamicfake.FakeDynamicClient")
+		}
+		errDyn.PrependReactor("get", "clusterserviceversions", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serrors.NewForbidden(
+				schema.GroupResource{Group: "operators.coreos.com", Resource: "clusterserviceversions"},
+				"my-op.v1", errors.New("rbac"))
+		})
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{"name": "my-op"},
+			"status":   map[string]interface{}{"currentCSV": "my-op.v1"},
+		}}
+		if _, proceed, err := subscriptionToRecord(ctx, errDyn, sub); proceed || err == nil {
+			t.Fatalf("expected the Forbidden error to propagate, got proceed=%v err=%v", proceed, err)
 		}
 	})
 
@@ -494,8 +503,8 @@ func Test_subscriptionToRecord_csvLookup(t *testing.T) {
 			"spec":     map[string]interface{}{"name": "my-op"},
 			"status":   map[string]interface{}{"currentCSV": "my-op.v1"},
 		}}
-		if _, ok := subscriptionToRecord(ctx, dyn, sub); ok {
-			t.Fatal("expected rejection for a non-Succeeded CSV phase")
+		if _, ok, err := subscriptionToRecord(ctx, dyn, sub); ok || err != nil {
+			t.Fatalf("expected rejection for a non-Succeeded CSV phase, got ok=%v err=%v", ok, err)
 		}
 	})
 }
@@ -1118,7 +1127,7 @@ func probePhaseFixture() (
 ) {
 	credName := "acm-credentials-schedule-20260101000000"
 	backup = completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	probeName = getValidKsRestoreName("r1", operatorListProbeNameSuffix+"-"+credName)
+	probeName = operatorListProbeName("r1", credName)
 	newRestore = func() *v1beta1.Restore {
 		return &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"}}
 	}
@@ -1167,6 +1176,11 @@ func Test_reconcileOperatorListProbe_phaseTransitions(t *testing.T) {
 		}
 		if restore.Status.Phase != v1beta1.RestorePhaseError {
 			t.Fatalf("phase=%s", restore.Status.Phase)
+		}
+		opVal := restore.Status.OperatorValidation
+		if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed ||
+			opVal.BackupName != "acm-credentials-schedule-20260101000000" {
+			t.Fatalf("expected a Failed operator validation status against the probed backup, got %+v", opVal)
 		}
 	})
 }
@@ -1348,6 +1362,35 @@ func Test_reconcileOperatorListProbe_unknownPhaseKeepsWaiting(t *testing.T) {
 	}
 }
 
+func Test_operatorListProbeName_distinctAfterTruncation(t *testing.T) {
+	t.Parallel()
+	// A Restore name long enough that getValidKsRestoreName's old scheme (plain
+	// concatenation, truncated to 252 chars) would cut off the distinguishing suffix
+	// of both credential backup names at an identical point, colliding them.
+	longRestoreName := strings.Repeat("r", 230)
+	credA := "acm-credentials-schedule-20261207090000"
+	credB := "acm-credentials-schedule-20261207100000"
+
+	nameA := operatorListProbeName(longRestoreName, credA)
+	nameB := operatorListProbeName(longRestoreName, credB)
+	if nameA == nameB {
+		t.Fatalf("expected distinct probe names for distinct backups, got %q for both", nameA)
+	}
+	if len(nameA) > 252 || len(nameB) > 252 {
+		t.Fatalf("expected probe names within the Kubernetes name length limit, got %d and %d", len(nameA), len(nameB))
+	}
+
+	// Short Restore names must also stay distinct and deterministic across calls.
+	first := operatorListProbeName("r1", credA)
+	second := operatorListProbeName("r1", credA)
+	if first != second {
+		t.Fatalf("expected operatorListProbeName to be deterministic for the same inputs, got %q and %q", first, second)
+	}
+	if operatorListProbeName("r1", credA) == operatorListProbeName("r1", credB) {
+		t.Fatal("expected distinct probe names for distinct backups with a short Restore name")
+	}
+}
+
 func Test_createOperatorListVeleroRestore(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1463,6 +1506,46 @@ func Test_reconcileOperatorValidation_nonSyncTrustsClusterConfigMap(t *testing.T
 	if len(veleroRestores.Items) != 0 {
 		t.Fatalf("expected no probe restore for a one-shot restore with an existing ConfigMap, got %+v",
 			veleroRestores.Items)
+	}
+}
+
+// Test_reconcileOperatorValidation_explicitBackupIgnoresStaleConfigMap guards against a
+// non-sync restore validating an explicit, non-latest credentials backup against a
+// required-operators ConfigMap left on the cluster by something else entirely (e.g. a
+// live inventory refreshed by BackupSchedule's own reconcile, or a different restore's
+// probe) - the ConfigMap carries no record of which backup produced it.
+func Test_reconcileOperatorValidation_explicitBackupIgnoresStaleConfigMap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	credName := "acm-credentials-schedule-20260101000000"
+	backup := completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	// A ConfigMap already on the cluster for an unrelated/live inventory, not this backup.
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: "backup-ns"},
+		Data:       map[string]string{"schemaVersion": operatorInventorySchemaVersion, "operators": "[]"},
+	}
+	restore := &v1beta1.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"},
+		Spec:       v1beta1.RestoreSpec{VeleroCredentialsBackupName: &credName},
+	}
+	r := newSyncReconciler(t, restore, backup, cm)
+
+	_, proceed, err := r.reconcileOperatorValidation(ctx, restore)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPending ||
+		restore.Status.OperatorValidation.BackupName != credName {
+		t.Fatalf("expected an explicit backup to go through the probe path instead of the stale ConfigMap, got %+v",
+			restore.Status.OperatorValidation)
+	}
+
+	veleroRestores := &veleroapi.RestoreList{}
+	if err := r.List(ctx, veleroRestores, client.InNamespace("backup-ns")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(veleroRestores.Items) != 1 {
+		t.Fatalf("expected a probe restore to be created, got %+v", veleroRestores.Items)
 	}
 }
 
