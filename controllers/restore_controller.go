@@ -294,7 +294,11 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	isValidSync, msg := isValidSyncOptions(restore)
 	sync := isValidSync && restore.IsPhaseEnabled()
 	isPVCStep := isPVCInitializationStep(restore, veleroRestoreList)
-	initRestoreCond := len(veleroRestoreList.Items) == 0 || sync
+	// Operator-validation probe restores are owned by this ACM Restore too (see
+	// createOperatorListVeleroRestore), so they show up in veleroRestoreList once
+	// validation has created one. They are not a data restore, so a restore whose
+	// only owned Velero Restore is a probe must still be treated as not-yet-started.
+	initRestoreCond := mainVeleroRestoreCount(veleroRestoreList) == 0 || sync
 
 	initOrPVC := initRestoreCond || isPVCStep
 	var noNewVeleroRestoreCreated bool
@@ -650,6 +654,19 @@ func (backups mostRecent) Swap(i, j int) {
 
 func (backups mostRecent) Less(i, j int) bool {
 	return backups[j].Status.StartTimestamp.Before(backups[i].Status.StartTimestamp)
+}
+
+// mainVeleroRestoreCount counts the Velero restores owned by this ACM Restore,
+// excluding operator-validation probe restores (see isOperatorValidationVeleroRestore),
+// which exist to validate required operators and never carry hub data.
+func mainVeleroRestoreCount(veleroRestoreList veleroapi.RestoreList) int {
+	count := 0
+	for i := range veleroRestoreList.Items {
+		if !isOperatorValidationVeleroRestore(&veleroRestoreList.Items[i]) {
+			count++
+		}
+	}
+	return count
 }
 
 // areTrackedRestoresMissing checks if any tracked Velero restore is missing from the cluster

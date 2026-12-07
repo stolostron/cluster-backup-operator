@@ -301,7 +301,16 @@ func setRestorePhase(
 		return restore.Status.Phase, cleanupOnEnabled
 	}
 
-	if veleroRestoreList == nil || len(veleroRestoreList.Items) == 0 {
+	// Operator-validation probe restores are owned by this ACM Restore but carry no
+	// hub data (see isOperatorValidationVeleroRestore); a restore whose only owned
+	// Velero Restore is a probe has not actually run yet and must not be reported
+	// as complete just because the probe filtered out of getLatestVeleroRestores
+	// below leaves nothing to check.
+	hasMainRestore := false
+	if veleroRestoreList != nil {
+		hasMainRestore = mainVeleroRestoreCount(*veleroRestoreList) > 0
+	}
+	if !hasMainRestore {
 		if isSkipAllRestores(restore) {
 			restore.Status.Phase = v1beta1.RestorePhaseFinished
 			restore.Status.LastMessage = fmt.Sprintf(noopMsg, restore.Name)

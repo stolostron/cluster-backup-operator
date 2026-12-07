@@ -169,9 +169,15 @@ func collectInstalledHubOperators(
 		}
 		subList, err := dyn.Resource(subscriptionGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			if k8serr.IsForbidden(err) || metaIsNoMatch(err) {
+			if metaIsNoMatch(err) {
+				// Subscription CRD not installed (no OLM on this hub) - the empty
+				// inventory collected so far is accurate, not partial.
 				return records, nil
 			}
+			// A Forbidden (or any other) error here means this namespace's operators
+			// could not be observed: returning the partial list as success would let
+			// the caller overwrite a complete prior inventory with incomplete data.
+			// Propagate so updateRequiredOperatorsConfigMap fails open and keeps it.
 			return nil, err
 		}
 		for j := range subList.Items {
@@ -205,9 +211,11 @@ func subscriptionToRecord(
 		return hubOperatorRecord{}, false
 	}
 	channel, _, _ := unstructured.NestedString(sub.Object, "spec", "channel")
-	csvName, _, _ := unstructured.NestedString(sub.Object, "status", "currentCSV")
+	// installedCSV is the version actually running; currentCSV is the newest version
+	// known to the channel and can be a pending upgrade that isn't installed yet.
+	csvName, _, _ := unstructured.NestedString(sub.Object, "status", "installedCSV")
 	if csvName == "" {
-		csvName, _, _ = unstructured.NestedString(sub.Object, "status", "installedCSV")
+		csvName, _, _ = unstructured.NestedString(sub.Object, "status", "currentCSV")
 	}
 	if csvName == "" {
 		return hubOperatorRecord{}, false
@@ -364,18 +372,32 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 			setOperatorValidationSkipped(restore, msgOperatorsNotValidatedCredsSkipped)
 			return ctrl.Result{}, true, nil
 		}
-		return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", cmErr)
+		return operatorValidationError(
+			ctx, restore, "read the required-operators ConfigMap", existingOperatorValidationBackupName(restore), cmErr,
+		)
 	}
 
 	if cmErr == nil {
 		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 	}
 	if !k8serr.IsNotFound(cmErr) {
-		return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", cmErr)
+		return operatorValidationError(
+			ctx, restore, "read the required-operators ConfigMap", existingOperatorValidationBackupName(restore), cmErr,
+		)
 	}
 
 	// ConfigMap not on cluster — run probe Velero restore from credentials backup.
 	return r.reconcileOperatorListProbe(ctx, restore, credBackup)
+}
+
+// existingOperatorValidationBackupName returns the credentials backup name already
+// recorded on the restore's operator validation status, if any, so error paths that
+// don't resolve a backup name of their own don't clobber a previously known one.
+func existingOperatorValidationBackupName(restore *v1beta1.Restore) string {
+	if restore.Status.OperatorValidation == nil {
+		return ""
+	}
+	return restore.Status.OperatorValidation.BackupName
 }
 
 // operatorValidationError records a clear, actionable restore status for an
@@ -383,15 +405,18 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 // RBAC misconfiguration reading CSVs/CRDs), instead of silently bubbling a raw
 // API error up through Reconcile with no explanation in status. It requeues
 // like every other operator validation failure path so the check retries
-// automatically once the underlying problem is fixed.
+// automatically once the underlying problem is fixed. backupName should be the
+// credentials backup this check ran against, if known, so sync-mode's
+// same-backup short-circuit and the status display keep tracking it through
+// the failure instead of reverting to "n/a".
 func operatorValidationError(
 	ctx context.Context,
 	restore *v1beta1.Restore,
-	action string,
+	action, backupName string,
 	err error,
 ) (ctrl.Result, bool, error) {
 	msg := fmt.Sprintf("unable to %s for operator validation: %v", action, err)
-	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, "", msg, nil)
+	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, backupName, msg, nil)
 	updateRestoreStatus(log.FromContext(ctx), v1beta1.RestorePhaseError, msg, restore)
 	return ctrl.Result{RequeueAfter: failureInterval}, false, nil
 }
@@ -405,7 +430,6 @@ func setOperatorValidationSkipped(restore *v1beta1.Restore, msg string) {
 	appendRestoreStatusMessage(restore, msg)
 }
 
-//nolint:funlen
 func (r *RestoreReconciler) reconcileOperatorListProbe(
 	ctx context.Context,
 	restore *v1beta1.Restore,
@@ -413,7 +437,9 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 ) (ctrl.Result, bool, error) {
 	veleroBackups := &veleroapi.BackupList{}
 	if err := r.List(ctx, veleroBackups, client.InNamespace(restore.Namespace)); err != nil {
-		return operatorValidationError(ctx, restore, "list Velero backups", err)
+		return operatorValidationError(
+			ctx, restore, "list Velero backups", existingOperatorValidationBackupName(restore), err,
+		)
 	}
 	credName, _, err := getVeleroBackupName(
 		ctx, r.Client, restore.Namespace, Credentials, credBackupSpec, veleroBackups,
@@ -440,16 +466,50 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 	var existing veleroapi.Restore
 	getErr := r.Get(ctx, types.NamespacedName{Name: probeName, Namespace: restore.Namespace}, &existing)
 	if getErr != nil && !k8serr.IsNotFound(getErr) {
-		return operatorValidationError(ctx, restore, "read the operator-list probe restore", getErr)
+		return operatorValidationError(ctx, restore, "read the operator-list probe restore", credName, getErr)
 	}
 	if k8serr.IsNotFound(getErr) {
-		if err := r.createOperatorListVeleroRestore(ctx, restore, probeName, credName); err != nil {
-			return operatorValidationError(ctx, restore, "create the operator-list probe restore", err)
-		}
-		setOperatorValidationPending(restore, credName, msgRestoringOperatorList)
-		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
+		return r.createNewOperatorListProbe(ctx, restore, probeName, credName)
 	}
 
+	return r.resolveOperatorListProbePhase(ctx, restore, &existing, probeName, credName)
+}
+
+// createNewOperatorListProbe starts a fresh probe restore for a credentials backup
+// that hasn't been validated before (a different credName always means a new probe
+// name - see getValidKsRestoreName). Any inventory ConfigMap left by a previous
+// backup's probe is cleared first: ExistingResourcePolicy=Update only updates
+// resources present in the new backup, so if this backup has no inventory
+// ConfigMap, a stale one would otherwise survive and be validated as if current.
+func (r *RestoreReconciler) createNewOperatorListProbe(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	probeName, credName string,
+) (ctrl.Result, bool, error) {
+	staleCM := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name:      v1beta1.HubRequiredOperatorsConfigMapName,
+		Namespace: restore.Namespace,
+	}}
+	if delErr := r.Delete(ctx, staleCM); delErr != nil && !k8serr.IsNotFound(delErr) {
+		return operatorValidationError(
+			ctx, restore, "clear the stale required-operators ConfigMap", credName, delErr,
+		)
+	}
+	if err := r.createOperatorListVeleroRestore(ctx, restore, probeName, credName); err != nil {
+		return operatorValidationError(ctx, restore, "create the operator-list probe restore", credName, err)
+	}
+	setOperatorValidationPending(restore, credName, msgRestoringOperatorList)
+	return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
+}
+
+// resolveOperatorListProbePhase reacts to the current phase of an already-existing
+// operator-list probe restore.
+func (r *RestoreReconciler) resolveOperatorListProbePhase(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	existing *veleroapi.Restore,
+	probeName, credName string,
+) (ctrl.Result, bool, error) {
 	phase := existing.Status.Phase
 	if phase == "" {
 		phase = veleroapi.RestorePhaseNew
@@ -473,7 +533,7 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 				setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
 				return ctrl.Result{}, true, nil
 			}
-			return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", err)
+			return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", credName, err)
 		}
 		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 	default:
@@ -537,15 +597,17 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 	restore *v1beta1.Restore,
 	cm *corev1.ConfigMap,
 ) (ctrl.Result, bool, error) {
+	backupName := existingOperatorValidationBackupName(restore)
+
 	records, schema, err := parseOperatorInventoryConfigMap(cm)
 	if err != nil {
 		msg := fmt.Sprintf("invalid operator inventory ConfigMap: %v", err)
-		failOperatorValidation(restore, msg, nil)
+		failOperatorValidation(restore, backupName, msg, nil)
 		return operatorValidationFailureResult(), false, nil
 	}
 	if schema != operatorInventorySchemaVersion {
 		msg := fmt.Sprintf("unsupported operator inventory schemaVersion %q", schema)
-		failOperatorValidation(restore, msg, nil)
+		failOperatorValidation(restore, backupName, msg, nil)
 		return operatorValidationFailureResult(), false, nil
 	}
 	if len(records) == 0 {
@@ -555,12 +617,11 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 
 	missing, err := findMissingHubOperators(ctx, r.DynamicClient, records)
 	if err != nil {
-		return operatorValidationError(ctx, restore, "check installed operators", err)
+		return operatorValidationError(ctx, restore, "check installed operators", backupName, err)
 	}
 	if len(missing) == 0 {
-		backupName := "n/a"
-		if restore.Status.OperatorValidation != nil && restore.Status.OperatorValidation.BackupName != "" {
-			backupName = restore.Status.OperatorValidation.BackupName
+		if backupName == "" {
+			backupName = "n/a"
 		}
 		msg := fmt.Sprintf("operator validation passed (%d operators checked)", len(records))
 		setOperatorValidationState(restore, v1beta1.OperatorValidationPassed, backupName, msg, nil)
@@ -570,12 +631,12 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 	}
 
 	msg := "required operators missing on this cluster: " + strings.Join(missing, "; ")
-	failOperatorValidation(restore, msg, missing)
+	failOperatorValidation(restore, backupName, msg, missing)
 	return operatorValidationFailureResult(), false, nil
 }
 
-func failOperatorValidation(restore *v1beta1.Restore, msg string, missing []string) {
-	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, "", msg, missing)
+func failOperatorValidation(restore *v1beta1.Restore, backupName, msg string, missing []string) {
+	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, backupName, msg, missing)
 	restore.Status.LastMessage = msg
 	appendRestoreStatusMessage(restore, msg)
 	if restore.IsPhaseEnabled() {
@@ -629,25 +690,28 @@ func csvSucceededInNamespace(
 		csv, err := dyn.Resource(csvGVR).Namespace(namespace).Get(ctx, csvName, metav1.GetOptions{})
 		if err == nil {
 			phase, _, _ := unstructured.NestedString(csv.Object, "status", "phase")
-			return phase == "" || phase == "Succeeded", nil
+			return phase == "Succeeded", nil
 		}
 		if !k8serr.IsNotFound(err) {
 			return false, err
 		}
 	}
-	// AllNamespaces installs may copy CSV to openshift-operators
+	// AllNamespaces installs may copy the CSV to openshift-operators under the same
+	// name; match by the OLM "<package>.v<version>" CSV naming convention rather
+	// than displayName/name substring, so e.g. package "widget" cannot be satisfied
+	// by an unrelated "widget-helper.v2" CSV.
 	list, err := dyn.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return false, err
 	}
 	for i := range list.Items {
 		item := &list.Items[i]
-		specName, _, _ := unstructured.NestedString(item.Object, "spec", "displayName")
-		if strings.Contains(specName, pkg) || strings.Contains(item.GetName(), pkg) {
-			phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
-			if phase == "" || phase == "Succeeded" {
-				return true, nil
-			}
+		if !strings.HasPrefix(item.GetName(), pkg+".") {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+		if phase == "Succeeded" {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -664,10 +728,9 @@ func crdEstablished(ctx context.Context, dyn dynamic.Interface, crdName string) 
 		}
 		return false, err
 	}
-	conditions, found, _ := unstructured.NestedSlice(crd.Object, "status", "conditions")
-	if !found {
-		return true, nil
-	}
+	// A newly created CRD can exist before status.conditions is populated; treat
+	// that the same as "not yet Established" rather than assuming success.
+	conditions, _, _ := unstructured.NestedSlice(crd.Object, "status", "conditions")
 	for i := range conditions {
 		cond, ok := conditions[i].(map[string]interface{})
 		if !ok {

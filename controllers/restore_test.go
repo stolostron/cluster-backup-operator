@@ -1080,6 +1080,37 @@ func Test_getLatestVeleroRestores(t *testing.T) {
 // restores progress through appropriate states (started, running, finished)
 // while triggering cleanup operations at the right times and handling
 // sync operations correctly.
+// Test_mainVeleroRestoreCount verifies that operator-validation probe restores
+// (see isOperatorValidationVeleroRestore) are excluded from the count Reconcile
+// uses to decide whether to initialize data restores - a probe restore being
+// owned by the ACM Restore must not make Reconcile think data restores already
+// exist.
+func Test_mainVeleroRestoreCount(t *testing.T) {
+	t.Parallel()
+
+	probe := veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "r1-operator-list-probe",
+			Labels: map[string]string{
+				operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+			},
+		},
+	}
+	mainRestore := veleroapi.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1-creds-restore"}}
+
+	if got := mainVeleroRestoreCount(veleroapi.RestoreList{}); got != 0 {
+		t.Fatalf("empty list: got %d, want 0", got)
+	}
+	if got := mainVeleroRestoreCount(veleroapi.RestoreList{Items: []veleroapi.Restore{probe}}); got != 0 {
+		t.Fatalf("probe-only list: got %d, want 0", got)
+	}
+	if got := mainVeleroRestoreCount(
+		veleroapi.RestoreList{Items: []veleroapi.Restore{probe, mainRestore}},
+	); got != 1 {
+		t.Fatalf("probe+main list: got %d, want 1", got)
+	}
+}
+
 func Test_setRestorePhase(t *testing.T) {
 	skipRestore := "skip"
 	latestBackupStr := "latest"
@@ -1337,6 +1368,74 @@ func Test_setRestorePhase(t *testing.T) {
 				},
 			},
 			wantPhase:            v1beta1.RestorePhaseFinishedWithErrors,
+			wantCleanupOnEnabled: false,
+		},
+		{
+			// Operator-validation probe restores (see isOperatorValidationVeleroRestore)
+			// are owned by the ACM Restore too, so they can be the only item in
+			// restoreList before any data restore is created. A restore whose only
+			// owned Velero Restore is a probe has not actually run yet.
+			name: "Restore list has only an operator-validation probe, NOT skip all, return Started",
+			args: args{
+				restore: createACMRestore("Restore", "velero-ns").
+					syncRestoreWithNewBackups(false).
+					cleanupBeforeRestore(v1beta1.CleanupTypeNone).
+					veleroManagedClustersBackupName(skipRestore).
+					veleroCredentialsBackupName(latestBackupStr).
+					veleroResourcesBackupName(latestBackupStr).
+					phase(v1beta1.RestorePhaseRunning).object,
+
+				restoreList: &veleroapi.RestoreList{
+					Items: []veleroapi.Restore{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      "r1-operator-list-probe",
+								Namespace: "velero-ns",
+								Labels: map[string]string{
+									operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+								},
+							},
+							Spec: veleroapi.RestoreSpec{BackupName: "backup-1"},
+							Status: veleroapi.RestoreStatus{
+								Phase: veleroapi.RestorePhaseCompleted,
+							},
+						},
+					},
+				},
+			},
+			wantPhase:            v1beta1.RestorePhaseStarted,
+			wantCleanupOnEnabled: false,
+		},
+		{
+			name: "Restore list has only an operator-validation probe AND skip all, return Finished",
+			args: args{
+				restore: createACMRestore("Restore", "velero-ns").
+					syncRestoreWithNewBackups(false).
+					cleanupBeforeRestore(v1beta1.CleanupTypeNone).
+					veleroManagedClustersBackupName(skipRestore).
+					veleroCredentialsBackupName(skipRestore).
+					veleroResourcesBackupName(skipRestore).
+					phase(v1beta1.RestorePhaseRunning).object,
+
+				restoreList: &veleroapi.RestoreList{
+					Items: []veleroapi.Restore{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      "r1-operator-list-probe",
+								Namespace: "velero-ns",
+								Labels: map[string]string{
+									operatorRestorePhaseLabel: operatorRestorePhaseValidationValue,
+								},
+							},
+							Spec: veleroapi.RestoreSpec{BackupName: "backup-1"},
+							Status: veleroapi.RestoreStatus{
+								Phase: veleroapi.RestorePhaseCompleted,
+							},
+						},
+					},
+				},
+			},
+			wantPhase:            v1beta1.RestorePhaseFinished,
 			wantCleanupOnEnabled: false,
 		},
 	}
