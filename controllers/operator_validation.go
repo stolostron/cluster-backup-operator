@@ -47,6 +47,8 @@ const (
 		"no operator list on the cluster"
 	msgOperatorValidationBypassed = "operator validation skipped because spec.ignoreOpValidation is true"
 	msgRestoringOperatorList      = "restoring operator list from credentials backup before hub restore"
+
+	actionReadRequiredOperatorsConfigMap = "read the required-operators ConfigMap"
 )
 
 var (
@@ -373,7 +375,7 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 			return ctrl.Result{}, true, nil
 		}
 		return operatorValidationError(
-			ctx, restore, "read the required-operators ConfigMap", existingOperatorValidationBackupName(restore), cmErr,
+			ctx, restore, actionReadRequiredOperatorsConfigMap, existingOperatorValidationBackupName(restore), cmErr,
 		)
 	}
 
@@ -382,7 +384,7 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 	}
 	if !k8serr.IsNotFound(cmErr) {
 		return operatorValidationError(
-			ctx, restore, "read the required-operators ConfigMap", existingOperatorValidationBackupName(restore), cmErr,
+			ctx, restore, actionReadRequiredOperatorsConfigMap, existingOperatorValidationBackupName(restore), cmErr,
 		)
 	}
 
@@ -533,7 +535,7 @@ func (r *RestoreReconciler) resolveOperatorListProbePhase(
 				setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
 				return ctrl.Result{}, true, nil
 			}
-			return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", credName, err)
+			return operatorValidationError(ctx, restore, actionReadRequiredOperatorsConfigMap, credName, err)
 		}
 		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 	default:
@@ -681,6 +683,19 @@ func findMissingHubOperators(
 	return missing, nil
 }
 
+// olmPackageNamespaceLabelSuffix mirrors OLM's own normalization when it writes the
+// "operators.coreos.com/<package>.<namespace>" label on a CSV: a Kubernetes label name
+// segment is capped at 63 characters, so OLM truncates <package>.<namespace> to fit and
+// trims any trailing ".", "_", "-" left dangling by the cut.
+func olmPackageNamespaceLabelSuffix(pkg, namespace string) string {
+	const maxLabelSegmentLen = 63
+	suffix := pkg + "." + namespace
+	if len(suffix) > maxLabelSegmentLen {
+		suffix = suffix[:maxLabelSegmentLen]
+	}
+	return strings.TrimRight(suffix, "._-")
+}
+
 func csvSucceededInNamespace(
 	ctx context.Context,
 	dyn dynamic.Interface,
@@ -703,7 +718,7 @@ func csvSucceededInNamespace(
 	// "operators.coreos.com/<package>.<namespace>" for each namespace it operates
 	// in, which is the authoritative package identity to match on instead.
 	list, err := dyn.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("operators.coreos.com/%s.%s", pkg, namespace),
+		LabelSelector: fmt.Sprintf("operators.coreos.com/%s", olmPackageNamespaceLabelSuffix(pkg, namespace)),
 	})
 	if err != nil {
 		return false, err
