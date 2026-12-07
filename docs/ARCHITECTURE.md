@@ -111,7 +111,7 @@ cluster.open-cluster-management.io/backup: ""
 ### RestoreReconciler
 
 1. Reconcile loop triggered by `Restore` CR changes; requeues every 1 minute until finished.
-2. After storage validation, runs **operator validation** (`controllers/operator_validation.go`): load `acm-dr-required-operators` from the cluster or from a probe Velero restore of the credentials backup (configmaps only). Checks OLM CSV `Succeeded` and CRD `Established` for each recorded operator unless `spec.ignoreOpValidation` is set.
+2. After storage validation, runs **operator validation** (`controllers/operator_validation.go`): load `acm-dr-required-operators` from the cluster or from a probe Velero restore of the credentials backup (configmaps only). Checks OLM CSV `Succeeded` and CRD `Established` for each recorded operator unless `spec.ignoreOpValidation` is set. A `Passed`/`Skipped` outcome normally ends validation for a restore, but `syncRestoreWithNewBackups` restores keep ingesting new credentials backups indefinitely, so they re-run validation against each newly resolved backup (cheaply short-circuited when the backup hasn't changed) — this lets an operator that goes missing later flip an `Enabled` restore to `EnabledWithErrors`.
 3. Calls `getVeleroRestoreName` to derive the Velero Restore name (`<restore-name>-<backup-name>`).
 4. If the Velero Restore CR does not exist: sets `spec.backupName` and creates it.
 5. If the Velero Restore CR exists: reads phase and updates `Restore.Status`. Probe restores for operator validation are excluded from aggregated phase.

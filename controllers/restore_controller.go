@@ -265,7 +265,7 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		ensureOperatorValidationBypassed(restore)
 	}
 
-	if !operatorValidationAllowsHubRestore(restore) {
+	if operatorValidationShouldRun(restore) {
 		opResult, proceed, opErr := r.reconcileOperatorValidation(ctx, restore)
 		if opErr != nil {
 			return ctrl.Result{}, opErr

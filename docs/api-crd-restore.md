@@ -50,7 +50,6 @@ spec:
 | `veleroManagedClustersBackupName`  | string    | Name of the Velero backup for managed clusters. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `veleroResourcesBackupName`        | string    | Name of the Velero backup for resources. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `ignoreOpValidation`               | boolean   | If true, skip required-operator preflight before creating Velero restores. Default: false. |
-| `veleroGenericResourcesBackupName` | string    | Name of the Velero backup for generic resources. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 
 ---
 
@@ -67,7 +66,7 @@ spec:
 | `veleroManagedClustersRestoreName` | string    | Name of the Velero restore for managed clusters. |
 | `veleroResourcesRestoreName`       | string    | Name of the Velero restore for resources. |
 | `veleroOperatorListRestoreName`    | string    | Velero restore used to fetch `acm-dr-required-operators` from the credentials backup. |
-| `operatorValidation`               | object    | Preflight outcome: `state` (`Passed`, `Failed`, `Skipped`, `Bypassed`, `Pending`, `RestoringList`), `message`, `missingOperators`, `backupName`. |
+| `operatorValidation`               | object    | Preflight outcome: `state` (`Passed`, `Failed`, `Skipped`, `Bypassed`, `Pending`, `RestoringList`), `message`, `missingOperators`, `backupName` (the credentials backup the check ran against). For `syncRestoreWithNewBackups` restores, validation re-runs against each new credentials backup instead of only once. |
 
 ---
 

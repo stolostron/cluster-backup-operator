@@ -42,9 +42,11 @@ const (
 	operatorRestorePhaseValidationValue = "operator-validation"
 	operatorListProbeNameSuffix         = "operator-list"
 
-	msgOperatorsNotValidatedNoList = "operators not validated — no operator list in backup"
-	msgOperatorValidationBypassed  = "operator validation skipped because spec.ignoreOpValidation is true"
-	msgRestoringOperatorList       = "restoring operator list from credentials backup before hub restore"
+	msgOperatorsNotValidatedNoList       = "operators not validated — no operator list in backup"
+	msgOperatorsNotValidatedCredsSkipped = "operators not validated — credentials backup skipped and " +
+		"no operator list on the cluster"
+	msgOperatorValidationBypassed = "operator validation skipped because spec.ignoreOpValidation is true"
+	msgRestoringOperatorList      = "restoring operator list from credentials backup before hub restore"
 )
 
 var (
@@ -276,22 +278,26 @@ func isOperatorValidationVeleroRestore(vr *veleroapi.Restore) bool {
 	return vr.Labels[operatorRestorePhaseLabel] == operatorRestorePhaseValidationValue
 }
 
-func operatorValidationAllowsHubRestore(restore *v1beta1.Restore) bool {
+// operatorValidationShouldRun reports whether operator validation must run (or
+// re-run) this reconcile. A Passed/Skipped outcome normally ends validation for
+// good, but sync-mode restores keep ingesting new credentials backups
+// indefinitely (see initVeleroRestores), so they must keep re-checking against
+// whichever backup is current — otherwise an operator that goes missing after
+// the first pass would never be caught again. A stale Bypassed status is also
+// re-evaluated once spec.ignoreOpValidation is unset again.
+func operatorValidationShouldRun(restore *v1beta1.Restore) bool {
 	if restore.Spec.IgnoreOpValidation {
-		return true
+		return false
 	}
 	st := restore.Status.OperatorValidation
 	if st == nil {
-		return false
-	}
-	switch st.State {
-	case v1beta1.OperatorValidationPassed,
-		v1beta1.OperatorValidationSkipped,
-		v1beta1.OperatorValidationBypassed:
 		return true
-	default:
-		return false
 	}
+	if st.State == v1beta1.OperatorValidationPassed || st.State == v1beta1.OperatorValidationSkipped {
+		isValidSync, _ := isValidSyncOptions(restore)
+		return isValidSync
+	}
+	return true
 }
 
 func ensureOperatorValidationBypassed(restore *v1beta1.Restore) {
@@ -328,37 +334,66 @@ func (r *RestoreReconciler) reconcileOperatorValidation(
 		return ctrl.Result{}, true, nil
 	}
 
+	credBackup := latestBackupStr
+	if restore.Spec.VeleroCredentialsBackupName != nil {
+		credBackup = strings.TrimSpace(strings.ToLower(*restore.Spec.VeleroCredentialsBackupName))
+	}
+
+	if credBackup != skipRestoreStr {
+		// Sync-mode restores keep ingesting new credentials backups indefinitely
+		// (see initVeleroRestores), so always resolve validation through the probe
+		// path — it is the only place that knows which concrete backup is
+		// current — instead of trusting whatever ConfigMap happens to already be
+		// on the cluster, which could be stale once a newer backup has landed.
+		if isValidSync, _ := isValidSyncOptions(restore); isValidSync {
+			return r.reconcileOperatorListProbe(ctx, restore, credBackup)
+		}
+	}
+
 	cm := &corev1.ConfigMap{}
 	cmErr := r.Get(ctx, types.NamespacedName{
 		Name:      v1beta1.HubRequiredOperatorsConfigMapName,
 		Namespace: restore.Namespace,
 	}, cm)
 
-	credBackup := latestBackupStr
-	if restore.Spec.VeleroCredentialsBackupName != nil {
-		credBackup = strings.TrimSpace(strings.ToLower(*restore.Spec.VeleroCredentialsBackupName))
-	}
-
 	if credBackup == skipRestoreStr {
 		if cmErr == nil {
 			return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 		}
 		if k8serr.IsNotFound(cmErr) {
-			setOperatorValidationSkipped(restore, "operators not validated — credentials backup skipped and no operator list on the cluster")
+			setOperatorValidationSkipped(restore, msgOperatorsNotValidatedCredsSkipped)
 			return ctrl.Result{}, true, nil
 		}
-		return ctrl.Result{}, false, cmErr
+		return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", cmErr)
 	}
 
 	if cmErr == nil {
 		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 	}
 	if !k8serr.IsNotFound(cmErr) {
-		return ctrl.Result{}, false, cmErr
+		return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", cmErr)
 	}
 
 	// ConfigMap not on cluster — run probe Velero restore from credentials backup.
 	return r.reconcileOperatorListProbe(ctx, restore, credBackup)
+}
+
+// operatorValidationError records a clear, actionable restore status for an
+// unexpected error encountered while validating required operators (e.g. an
+// RBAC misconfiguration reading CSVs/CRDs), instead of silently bubbling a raw
+// API error up through Reconcile with no explanation in status. It requeues
+// like every other operator validation failure path so the check retries
+// automatically once the underlying problem is fixed.
+func operatorValidationError(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	action string,
+	err error,
+) (ctrl.Result, bool, error) {
+	msg := fmt.Sprintf("unable to %s for operator validation: %v", action, err)
+	setOperatorValidationState(restore, v1beta1.OperatorValidationFailed, "", msg, nil)
+	updateRestoreStatus(log.FromContext(ctx), v1beta1.RestorePhaseError, msg, restore)
+	return ctrl.Result{RequeueAfter: failureInterval}, false, nil
 }
 
 func setOperatorValidationSkipped(restore *v1beta1.Restore, msg string) {
@@ -370,6 +405,7 @@ func setOperatorValidationSkipped(restore *v1beta1.Restore, msg string) {
 	appendRestoreStatusMessage(restore, msg)
 }
 
+//nolint:funlen
 func (r *RestoreReconciler) reconcileOperatorListProbe(
 	ctx context.Context,
 	restore *v1beta1.Restore,
@@ -377,7 +413,7 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 ) (ctrl.Result, bool, error) {
 	veleroBackups := &veleroapi.BackupList{}
 	if err := r.List(ctx, veleroBackups, client.InNamespace(restore.Namespace)); err != nil {
-		return ctrl.Result{}, false, err
+		return operatorValidationError(ctx, restore, "list Velero backups", err)
 	}
 	credName, _, err := getVeleroBackupName(
 		ctx, r.Client, restore.Namespace, Credentials, credBackupSpec, veleroBackups,
@@ -388,17 +424,27 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 		return ctrl.Result{RequeueAfter: failureInterval}, false, nil
 	}
 
+	// Already validated against this exact backup; skip re-probing and
+	// re-checking CSVs/CRDs until a newer credentials backup supersedes it.
+	// This is what lets sync-mode restores (which keep ingesting new backups —
+	// see initVeleroRestores) notice a later-missing operator without redoing
+	// the full check every reconcile once a backup has already passed.
+	if st := restore.Status.OperatorValidation; st != nil && st.BackupName == credName &&
+		(st.State == v1beta1.OperatorValidationPassed || st.State == v1beta1.OperatorValidationSkipped) {
+		return ctrl.Result{}, true, nil
+	}
+
 	probeName := getValidKsRestoreName(restore.Name, operatorListProbeNameSuffix+"-"+credName)
 	restore.Status.VeleroOperatorListRestoreName = probeName
 
 	var existing veleroapi.Restore
 	getErr := r.Get(ctx, types.NamespacedName{Name: probeName, Namespace: restore.Namespace}, &existing)
 	if getErr != nil && !k8serr.IsNotFound(getErr) {
-		return ctrl.Result{}, false, getErr
+		return operatorValidationError(ctx, restore, "read the operator-list probe restore", getErr)
 	}
 	if k8serr.IsNotFound(getErr) {
 		if err := r.createOperatorListVeleroRestore(ctx, restore, probeName, credName); err != nil {
-			return ctrl.Result{}, false, err
+			return operatorValidationError(ctx, restore, "create the operator-list probe restore", err)
 		}
 		setOperatorValidationPending(restore, credName, msgRestoringOperatorList)
 		return ctrl.Result{RequeueAfter: pvcWaitInterval}, false, nil
@@ -427,7 +473,7 @@ func (r *RestoreReconciler) reconcileOperatorListProbe(
 				setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
 				return ctrl.Result{}, true, nil
 			}
-			return ctrl.Result{}, false, err
+			return operatorValidationError(ctx, restore, "read the required-operators ConfigMap", err)
 		}
 		return r.validateOperatorsFromConfigMap(ctx, restore, cm)
 	default:
@@ -495,12 +541,12 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 	if err != nil {
 		msg := fmt.Sprintf("invalid operator inventory ConfigMap: %v", err)
 		failOperatorValidation(restore, msg, nil)
-		return operatorValidationFailureResult(restore), false, nil
+		return operatorValidationFailureResult(), false, nil
 	}
 	if schema != operatorInventorySchemaVersion {
 		msg := fmt.Sprintf("unsupported operator inventory schemaVersion %q", schema)
 		failOperatorValidation(restore, msg, nil)
-		return operatorValidationFailureResult(restore), false, nil
+		return operatorValidationFailureResult(), false, nil
 	}
 	if len(records) == 0 {
 		setOperatorValidationSkipped(restore, msgOperatorsNotValidatedNoList)
@@ -509,7 +555,7 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 
 	missing, err := findMissingHubOperators(ctx, r.DynamicClient, records)
 	if err != nil {
-		return ctrl.Result{}, false, err
+		return operatorValidationError(ctx, restore, "check installed operators", err)
 	}
 	if len(missing) == 0 {
 		backupName := "n/a"
@@ -525,7 +571,7 @@ func (r *RestoreReconciler) validateOperatorsFromConfigMap(
 
 	msg := "required operators missing on this cluster: " + strings.Join(missing, "; ")
 	failOperatorValidation(restore, msg, missing)
-	return operatorValidationFailureResult(restore), false, nil
+	return operatorValidationFailureResult(), false, nil
 }
 
 func failOperatorValidation(restore *v1beta1.Restore, msg string, missing []string) {
@@ -539,7 +585,7 @@ func failOperatorValidation(restore *v1beta1.Restore, msg string, missing []stri
 	}
 }
 
-func operatorValidationFailureResult(restore *v1beta1.Restore) ctrl.Result {
+func operatorValidationFailureResult() ctrl.Result {
 	return ctrl.Result{RequeueAfter: failureInterval}
 }
 

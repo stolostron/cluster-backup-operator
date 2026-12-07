@@ -12,18 +12,22 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/stolostron/cluster-backup-operator/api/v1beta1"
 	veleroapi "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func Test_namespaceEligibleForOperatorInventory(t *testing.T) {
@@ -127,35 +131,71 @@ func Test_csvOwnedCRDNames(t *testing.T) {
 	}
 }
 
-func Test_operatorValidationAllowsHubRestore(t *testing.T) {
-	t.Parallel()
-	restore := &v1beta1.Restore{}
-	if operatorValidationAllowsHubRestore(restore) {
-		t.Fatal("expected false when no status")
+func syncModeRestoreSpec() v1beta1.RestoreSpec {
+	latest := latestBackupStr
+	skip := skipRestoreStr
+	return v1beta1.RestoreSpec{
+		SyncRestoreWithNewBackups:       true,
+		VeleroManagedClustersBackupName: &skip,
+		VeleroCredentialsBackupName:     &latest,
+		VeleroResourcesBackupName:       &latest,
 	}
+}
+
+func Test_operatorValidationShouldRun(t *testing.T) {
+	t.Parallel()
+
+	restore := &v1beta1.Restore{}
+	if !operatorValidationShouldRun(restore) {
+		t.Fatal("expected true when no status yet")
+	}
+
 	restore.Spec.IgnoreOpValidation = true
-	if !operatorValidationAllowsHubRestore(restore) {
-		t.Fatal("expected true when ignoreOpValidation")
+	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: v1beta1.OperatorValidationPassed}
+	if operatorValidationShouldRun(restore) {
+		t.Fatal("expected false when ignoreOpValidation is set, regardless of status")
 	}
 	restore.Spec.IgnoreOpValidation = false
-	for _, st := range []v1beta1.OperatorValidationState{
-		v1beta1.OperatorValidationPassed,
-		v1beta1.OperatorValidationSkipped,
-		v1beta1.OperatorValidationBypassed,
-	} {
-		restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: st}
-		if !operatorValidationAllowsHubRestore(restore) {
-			t.Fatalf("expected true for state %s", st)
-		}
-	}
+
 	for _, st := range []v1beta1.OperatorValidationState{
 		v1beta1.OperatorValidationFailed,
 		v1beta1.OperatorValidationPending,
 		v1beta1.OperatorValidationRestoringList,
 	} {
 		restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: st}
-		if operatorValidationAllowsHubRestore(restore) {
-			t.Fatalf("expected false for state %s", st)
+		if !operatorValidationShouldRun(restore) {
+			t.Fatalf("expected true for state %s", st)
+		}
+	}
+
+	// A stale Bypassed status (left over from a prior ignoreOpValidation: true)
+	// must be re-evaluated once the spec no longer requests bypass.
+	restore.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: v1beta1.OperatorValidationBypassed}
+	if !operatorValidationShouldRun(restore) {
+		t.Fatal("expected true to re-run once ignoreOpValidation is unset, even with a stale Bypassed status")
+	}
+
+	// Passed/Skipped end validation for one-shot restores...
+	nonSync := &v1beta1.Restore{}
+	for _, st := range []v1beta1.OperatorValidationState{
+		v1beta1.OperatorValidationPassed,
+		v1beta1.OperatorValidationSkipped,
+	} {
+		nonSync.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: st}
+		if operatorValidationShouldRun(nonSync) {
+			t.Fatalf("expected false for non-sync restore in state %s", st)
+		}
+	}
+
+	// ...but sync-mode restores must keep re-checking against each new backup.
+	sync := &v1beta1.Restore{Spec: syncModeRestoreSpec()}
+	for _, st := range []v1beta1.OperatorValidationState{
+		v1beta1.OperatorValidationPassed,
+		v1beta1.OperatorValidationSkipped,
+	} {
+		sync.Status.OperatorValidation = &v1beta1.OperatorValidationStatus{State: st}
+		if !operatorValidationShouldRun(sync) {
+			t.Fatalf("expected true for sync-mode restore in state %s", st)
 		}
 	}
 }
@@ -171,6 +211,15 @@ func Test_ensureOperatorValidationBypassed(t *testing.T) {
 	ensureOperatorValidationBypassed(restore)
 	if len(restore.Status.Messages) > 1 {
 		t.Fatalf("expected deduped messages, got %v", restore.Status.Messages)
+	}
+}
+
+func Test_ensureOperatorValidationBypassed_noopWhenNotIgnoring(t *testing.T) {
+	t.Parallel()
+	restore := &v1beta1.Restore{}
+	ensureOperatorValidationBypassed(restore)
+	if restore.Status.OperatorValidation != nil {
+		t.Fatalf("expected no status change when ignoreOpValidation is false, got %+v", restore.Status.OperatorValidation)
 	}
 }
 
@@ -272,7 +321,7 @@ func Test_collectInstalledHubOperators(t *testing.T) {
 	k8sClient := createFakeClient(scheme, nsEligible, nsSkip)
 
 	sub := newOLMSubscription("sub1", "openshift-operators", "crunchy-postgres", "crunchy.v1")
-	csv := newOLMCSV("crunchy.v1", "openshift-operators", "Succeeded", "postgresclusters.postgres-operator.crunchydata.com")
+	csv := newOLMCSV("crunchy.v1", "openshift-operators", "postgresclusters.postgres-operator.crunchydata.com")
 	dyn := newOLMDynamicClient(sub, csv)
 
 	records, err := collectInstalledHubOperators(ctx, k8sClient, dyn)
@@ -298,11 +347,140 @@ func Test_collectInstalledHubOperators_ignoresIneligibleNamespaces(t *testing.T)
 	}
 }
 
+// Test_collectInstalledHubOperators_subscriptionListErrors covers the
+// per-namespace fail-open contract for OLM subscription listing: Forbidden or
+// a missing CRD (OLM not installed) must not block the backup, but any other
+// error must still propagate so it surfaces in updateRequiredOperatorsConfigMap's
+// log line rather than being silently swallowed.
+func Test_collectInstalledHubOperators_subscriptionListErrors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-operators"}}
+	k8sClient := createFakeClient(scheme, ns)
+
+	failOpenCases := []struct {
+		name string
+		err  error
+	}{
+		{"forbidden", k8serrors.NewForbidden(
+			schema.GroupResource{Group: "operators.coreos.com", Resource: "subscriptions"}, "", errors.New("rbac"))},
+		{"CRD not installed", errors.New(`no matches for kind "Subscription" in version "operators.coreos.com/v1alpha1"`)},
+	}
+	for _, tc := range failOpenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dyn := newOLMDynamicClient()
+			fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+			if !ok {
+				t.Fatal("expected *dynamicfake.FakeDynamicClient")
+			}
+			fakeDyn.PrependReactor("list", "subscriptions", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			records, err := collectInstalledHubOperators(ctx, k8sClient, dyn)
+			if err != nil || records == nil {
+				t.Fatalf("expected fail-open empty result, got records=%v err=%v", records, err)
+			}
+		})
+	}
+
+	t.Run("other errors propagate", func(t *testing.T) {
+		dyn := newOLMDynamicClient()
+		fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+		if !ok {
+			t.Fatal("expected *dynamicfake.FakeDynamicClient")
+		}
+		fakeDyn.PrependReactor("list", "subscriptions", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("connection refused")
+		})
+		if _, err := collectInstalledHubOperators(ctx, k8sClient, dyn); err == nil {
+			t.Fatal("expected a non-forbidden, non-missing-CRD error to propagate")
+		}
+	})
+}
+
+func Test_subscriptionToRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("missing package name is rejected", func(t *testing.T) {
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{},
+		}}
+		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
+			t.Fatal("expected rejection for a subscription with no package name")
+		}
+	})
+
+	t.Run("falls back to installedCSV when currentCSV is empty", func(t *testing.T) {
+		csv := newOLMCSV("my-op.v2", "ns")
+		dyn := newOLMDynamicClient(csv)
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{"name": "my-op"},
+			"status":   map[string]interface{}{"installedCSV": "my-op.v2"},
+		}}
+		rec, ok := subscriptionToRecord(ctx, dyn, sub)
+		if !ok || rec.CSV != "my-op.v2" {
+			t.Fatalf("ok=%v rec=%+v", ok, rec)
+		}
+	})
+
+	t.Run("missing CSV name is rejected", func(t *testing.T) {
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{"name": "my-op"},
+		}}
+		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
+			t.Fatal("expected rejection when neither currentCSV nor installedCSV is set")
+		}
+	})
+
+}
+
+// Test_subscriptionToRecord_csvLookup is split out from Test_subscriptionToRecord
+// to stay under the funlen limit.
+func Test_subscriptionToRecord_csvLookup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("CSV get error is rejected", func(t *testing.T) {
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{"name": "my-op"},
+			"status":   map[string]interface{}{"currentCSV": "missing.v1"},
+		}}
+		if _, ok := subscriptionToRecord(ctx, newOLMDynamicClient(), sub); ok {
+			t.Fatal("expected rejection when the CSV cannot be fetched")
+		}
+	})
+
+	t.Run("non-Succeeded CSV phase is rejected", func(t *testing.T) {
+		csv := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "operators.coreos.com/v1alpha1",
+			"kind":       "ClusterServiceVersion",
+			"metadata":   map[string]interface{}{"name": "my-op.v1", "namespace": "ns"},
+			"status":     map[string]interface{}{"phase": "Pending"},
+		}}
+		dyn := newOLMDynamicClient(csv)
+		sub := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "ns"},
+			"spec":     map[string]interface{}{"name": "my-op"},
+			"status":   map[string]interface{}{"currentCSV": "my-op.v1"},
+		}}
+		if _, ok := subscriptionToRecord(ctx, dyn, sub); ok {
+			t.Fatal("expected rejection for a non-Succeeded CSV phase")
+		}
+	})
+}
+
 func Test_findMissingHubOperators(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	crdName := "postgresclusters.postgres-operator.crunchydata.com"
-	csv := newOLMCSV("crunchy.v1", "openshift-operators", "Succeeded", crdName)
+	csv := newOLMCSV("crunchy.v1", "openshift-operators", crdName)
 	crd := newEstablishedCRD(crdName)
 	dyn := newOLMDynamicClient(csv, crd)
 
@@ -325,6 +503,87 @@ func Test_findMissingHubOperators(t *testing.T) {
 	}
 }
 
+func Test_findMissingHubOperators_crdQueryErrorPropagates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	crdName := "widgets.example.com"
+	csv := newOLMCSV("crunchy.v1", "ns", crdName)
+	dyn := newOLMDynamicClient(csv)
+	fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+	if !ok {
+		t.Fatal("expected *dynamicfake.FakeDynamicClient")
+	}
+	fakeDyn.PrependReactor("get", "customresourcedefinitions", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("etcd unavailable")
+	})
+
+	rec := hubOperatorRecord{Package: "crunchy", Namespace: "ns", CSV: "crunchy.v1", CRDs: []string{crdName}}
+	if _, err := findMissingHubOperators(ctx, dyn, []hubOperatorRecord{rec}); err == nil {
+		t.Fatal("expected CRD query error to propagate")
+	}
+}
+
+// Test_csvSucceededInNamespace_fallback covers the AllNamespaces-install
+// fallback: the recorded CSV name may no longer exist (e.g. the operator
+// channel bumped a version since the backup), but an AllNamespaces install
+// copies its CSV into the target namespace, discoverable by package name.
+func Test_csvSucceededInNamespace_fallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("get error other than not found propagates", func(t *testing.T) {
+		dyn := newOLMDynamicClient()
+		fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+		if !ok {
+			t.Fatal("expected *dynamicfake.FakeDynamicClient")
+		}
+		fakeDyn.PrependReactor("get", "clusterserviceversions", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("etcd unavailable")
+		})
+		if _, err := csvSucceededInNamespace(ctx, dyn, "ns", "my-op.v1", "my-op"); err == nil {
+			t.Fatal("expected error to propagate")
+		}
+	})
+
+	t.Run("list error during fallback propagates", func(t *testing.T) {
+		dyn := newOLMDynamicClient()
+		fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+		if !ok {
+			t.Fatal("expected *dynamicfake.FakeDynamicClient")
+		}
+		fakeDyn.PrependReactor("list", "clusterserviceversions", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("etcd unavailable")
+		})
+		if _, err := csvSucceededInNamespace(ctx, dyn, "ns", "", "my-op"); err == nil {
+			t.Fatal("expected list error to propagate")
+		}
+	})
+
+	t.Run("matches by displayName when the recorded CSV name is gone", func(t *testing.T) {
+		csv := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "operators.coreos.com/v1alpha1",
+			"kind":       "ClusterServiceVersion",
+			"metadata":   map[string]interface{}{"name": "crunchy-postgres.v5.6.0", "namespace": "openshift-operators"},
+			"spec":       map[string]interface{}{"displayName": "Crunchy Postgres for Kubernetes"},
+			"status":     map[string]interface{}{"phase": "Succeeded"},
+		}}
+		dyn := newOLMDynamicClient(csv)
+		ok, err := csvSucceededInNamespace(ctx, dyn, "openshift-operators", "crunchy-postgres.v5.6.1", "crunchy-postgres")
+		if err != nil || !ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("no match found", func(t *testing.T) {
+		csv := newOLMCSV("unrelated.v1", "openshift-operators")
+		dyn := newOLMDynamicClient(csv)
+		ok, err := csvSucceededInNamespace(ctx, dyn, "openshift-operators", "crunchy-postgres.v5.6.1", "crunchy-postgres")
+		if err != nil || ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	})
+}
+
 func Test_crdEstablished(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -340,6 +599,60 @@ func Test_crdEstablished(t *testing.T) {
 	}
 }
 
+func Test_crdEstablished_edgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("dynamic client is nil", func(t *testing.T) {
+		if _, err := crdEstablished(ctx, nil, "x"); err == nil {
+			t.Fatal("expected error for a nil dynamic client")
+		}
+	})
+
+	t.Run("no status.conditions assumes established", func(t *testing.T) {
+		crd := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata":   map[string]interface{}{"name": "nocrdstatus.example.com"},
+		}}
+		ok, err := crdEstablished(ctx, newOLMDynamicClient(crd), "nocrdstatus.example.com")
+		if err != nil || !ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("conditions present but none Established", func(t *testing.T) {
+		crd := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata":   map[string]interface{}{"name": "notyet.example.com"},
+			"status": map[string]interface{}{
+				"conditions": []interface{}{
+					map[string]interface{}{"type": "NamesAccepted", "status": "True"},
+				},
+			},
+		}}
+		ok, err := crdEstablished(ctx, newOLMDynamicClient(crd), "notyet.example.com")
+		if err != nil || ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("get error other than not found propagates", func(t *testing.T) {
+		dyn := newOLMDynamicClient()
+		fakeDyn, ok := dyn.(*dynamicfake.FakeDynamicClient)
+		if !ok {
+			t.Fatal("expected *dynamicfake.FakeDynamicClient")
+		}
+		fakeDyn.PrependReactor("get", "customresourcedefinitions", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("etcd unavailable")
+		})
+		if _, err := crdEstablished(ctx, dyn, "x.example.com"); err == nil {
+			t.Fatal("expected error to propagate")
+		}
+	})
+}
+
 func Test_updateRequiredOperatorsConfigMap(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -350,14 +663,15 @@ func Test_updateRequiredOperatorsConfigMap(t *testing.T) {
 	k8sClient := createFakeClient(scheme, ns)
 
 	sub := newOLMSubscription("sub1", backupNS, "my-op", "my-op.v1")
-	csv := newOLMCSV("my-op.v1", backupNS, "Succeeded")
+	csv := newOLMCSV("my-op.v1", backupNS)
 	dyn := newOLMDynamicClient(sub, csv)
 
 	if err := updateRequiredOperatorsConfigMap(ctx, k8sClient, dyn, backupNS); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	cm := &corev1.ConfigMap{}
-	if err := k8sClient.Get(ctx, client.ObjectKey{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: backupNS}, cm); err != nil {
+	cmKey := client.ObjectKey{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: backupNS}
+	if err := k8sClient.Get(ctx, cmKey, cm); err != nil {
 		t.Fatalf("get cm: %v", err)
 	}
 	if cm.Labels[backupCredsClusterLabel] != v1beta1.HubRequiredOperatorsBackupLabelValue {
@@ -369,6 +683,28 @@ func Test_updateRequiredOperatorsConfigMap(t *testing.T) {
 	}
 }
 
+// Test_updateRequiredOperatorsConfigMap_failsOpenOnOperatorListError locks in
+// the fail-open backup-side contract: a broken operator inventory must never
+// block the backup schedule (see updateRequiredOperatorsConfigMap's comment).
+func Test_updateRequiredOperatorsConfigMap_failsOpenOnOperatorListError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	k8sClient := createFakeClient(scheme)
+
+	// A nil dynamic client makes collectInstalledHubOperators fail immediately.
+	if err := updateRequiredOperatorsConfigMap(ctx, k8sClient, nil, "backup-ns"); err != nil {
+		t.Fatalf("expected fail-open (nil error) when the operator list cannot be read, got %v", err)
+	}
+
+	cm := &corev1.ConfigMap{}
+	cmKey := client.ObjectKey{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: "backup-ns"}
+	if err := k8sClient.Get(ctx, cmKey, cm); !k8serrors.IsNotFound(err) {
+		t.Fatalf("expected no ConfigMap to be written, got err=%v cm=%+v", err, cm)
+	}
+}
+
 func Test_validateOperatorsFromConfigMap(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -377,13 +713,18 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
 	_ = v1beta1.AddToScheme(scheme)
 
 	crdName := "postgresclusters.postgres-operator.crunchydata.com"
-	csv := newOLMCSV("crunchy.v1", "backup-ns", "Succeeded", crdName)
+	csv := newOLMCSV("crunchy.v1", "backup-ns", crdName)
 	crd := newEstablishedCRD(crdName)
 	dyn := newOLMDynamicClient(csv, crd)
 	r := &RestoreReconciler{Client: createFakeClient(scheme), DynamicClient: dyn}
 
 	t.Run("pass", func(t *testing.T) {
-		restore := &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Namespace: "backup-ns"}}
+		restore := &v1beta1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "backup-ns"},
+			Status: v1beta1.RestoreStatus{
+				OperatorValidation: &v1beta1.OperatorValidationStatus{BackupName: "creds-backup-1"},
+			},
+		}
 		cm := operatorInventoryConfigMap(`- package: crunchy-postgres
   namespace: backup-ns
   csv: crunchy.v1
@@ -392,6 +733,9 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
 		_, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
 		if err != nil || !proceed || restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPassed {
 			t.Fatalf("proceed=%v err=%v st=%+v", proceed, err, restore.Status.OperatorValidation)
+		}
+		if restore.Status.OperatorValidation.BackupName != "creds-backup-1" {
+			t.Fatalf("expected the prior BackupName to carry over, got %q", restore.Status.OperatorValidation.BackupName)
 		}
 	})
 	t.Run("skip empty inventory", func(t *testing.T) {
@@ -418,6 +762,90 @@ func Test_validateOperatorsFromConfigMap(t *testing.T) {
 			t.Fatalf("requeue=%v", res.RequeueAfter)
 		}
 	})
+}
+
+// Test_validateOperatorsFromConfigMap_malformedContent is split out from
+// Test_validateOperatorsFromConfigMap to stay under the funlen limit.
+func Test_validateOperatorsFromConfigMap_malformedContent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := &RestoreReconciler{}
+
+	t.Run("invalid YAML fails validation", func(t *testing.T) {
+		restore := &v1beta1.Restore{}
+		cm := operatorInventoryConfigMap("{{")
+		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		if err != nil || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if res.RequeueAfter != failureInterval {
+			t.Fatalf("requeue=%v", res.RequeueAfter)
+		}
+		opVal := restore.Status.OperatorValidation
+		if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed {
+			t.Fatalf("operatorValidation=%+v", opVal)
+		}
+	})
+
+	t.Run("unsupported schema version fails validation", func(t *testing.T) {
+		restore := &v1beta1.Restore{}
+		cm := &corev1.ConfigMap{Data: map[string]string{"schemaVersion": "2", "operators": "[]"}}
+		res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+		if err != nil || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if res.RequeueAfter != failureInterval {
+			t.Fatalf("requeue=%v", res.RequeueAfter)
+		}
+		opVal := restore.Status.OperatorValidation
+		if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed {
+			t.Fatalf("operatorValidation=%+v", opVal)
+		}
+	})
+}
+
+// Test_validateOperatorsFromConfigMap_queryError is split out from
+// Test_validateOperatorsFromConfigMap to stay under the funlen limit.
+func Test_validateOperatorsFromConfigMap_queryError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+
+	errDyn := newOLMDynamicClient()
+	fakeDyn, ok := errDyn.(*dynamicfake.FakeDynamicClient)
+	if !ok {
+		t.Fatal("expected *dynamicfake.FakeDynamicClient")
+	}
+	fakeDyn.PrependReactor("get", "clusterserviceversions", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewForbidden(
+			schema.GroupResource{Group: "operators.coreos.com", Resource: "clusterserviceversions"},
+			"crunchy.v1", errors.New("rbac"))
+	})
+	r := &RestoreReconciler{Client: createFakeClient(scheme), DynamicClient: errDyn}
+	restore := &v1beta1.Restore{Status: v1beta1.RestoreStatus{Phase: v1beta1.RestorePhaseStarted}}
+	cm := operatorInventoryConfigMap(`- package: crunchy-postgres
+  namespace: backup-ns
+  csv: crunchy.v1`)
+
+	res, proceed, err := r.validateOperatorsFromConfigMap(ctx, restore, cm)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != failureInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.Phase != v1beta1.RestorePhaseError {
+		t.Fatalf("phase=%s", restore.Status.Phase)
+	}
+	opVal := restore.Status.OperatorValidation
+	if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed {
+		t.Fatalf("operatorValidation=%+v", opVal)
+	}
+	if len(opVal.MissingOperators) != 0 {
+		t.Fatalf("expected no missing-operator list for a query error, got %v", opVal.MissingOperators)
+	}
 }
 
 func Test_reconcileOperatorValidation_skipCredNoCM(t *testing.T) {
@@ -453,11 +881,549 @@ func Test_reconcileOperatorValidation_bypass(t *testing.T) {
 	}
 }
 
-func Test_operatorValidationFailureResult(t *testing.T) {
+func newSyncReconciler(t *testing.T, objects ...client.Object) *RestoreReconciler {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = veleroapi.AddToScheme(scheme)
+	return &RestoreReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
+		Scheme: scheme,
+	}
+}
+
+func completedCredentialsBackup(name string, start time.Time) *veleroapi.Backup {
+	return createBackup(name, "backup-ns").
+		phase(veleroapi.BackupPhaseCompleted).
+		startTimestamp(metav1.NewTime(start)).
+		object
+}
+
+func Test_reconcileOperatorListProbe_shortCircuitsOnSameBackup(t *testing.T) {
 	t.Parallel()
-	res := operatorValidationFailureResult(&v1beta1.Restore{})
+	ctx := context.Background()
+	credName := "acm-credentials-schedule-20260101000000"
+	backup := completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	restore := &v1beta1.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"},
+		Status: v1beta1.RestoreStatus{
+			OperatorValidation: &v1beta1.OperatorValidationStatus{
+				State:      v1beta1.OperatorValidationPassed,
+				BackupName: credName,
+			},
+		},
+	}
+	r := newSyncReconciler(t, restore, backup)
+
+	_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || !proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPassed {
+		t.Fatalf("state changed unexpectedly: %+v", restore.Status.OperatorValidation)
+	}
+
+	veleroRestores := &veleroapi.RestoreList{}
+	if err := r.List(ctx, veleroRestores, client.InNamespace("backup-ns")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(veleroRestores.Items) != 0 {
+		t.Fatalf("expected no probe restore created, got %+v", veleroRestores.Items)
+	}
+}
+
+func Test_reconcileOperatorListProbe_newBackupCreatesProbe(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	newCredName := "acm-credentials-schedule-20260102000000"
+	backup := completedCredentialsBackup(newCredName, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+
+	restore := &v1beta1.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"},
+		Status: v1beta1.RestoreStatus{
+			OperatorValidation: &v1beta1.OperatorValidationStatus{
+				State:      v1beta1.OperatorValidationPassed,
+				BackupName: "acm-credentials-schedule-20260101000000",
+			},
+		},
+	}
+	r := newSyncReconciler(t, restore, backup)
+
+	res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != pvcWaitInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPending {
+		t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+	}
+	if restore.Status.OperatorValidation.BackupName != newCredName {
+		t.Fatalf("backupName=%s, want %s", restore.Status.OperatorValidation.BackupName, newCredName)
+	}
+
+	veleroRestores := &veleroapi.RestoreList{}
+	if err := r.List(ctx, veleroRestores, client.InNamespace("backup-ns")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(veleroRestores.Items) != 1 {
+		t.Fatalf("expected exactly one probe restore, got %+v", veleroRestores.Items)
+	}
+	if veleroRestores.Items[0].Spec.BackupName != newCredName {
+		t.Fatalf("probe backupName=%s, want %s", veleroRestores.Items[0].Spec.BackupName, newCredName)
+	}
+}
+
+// probePhaseFixture returns the shared credentials backup / probe name / restore
+// builder used by the reconcileOperatorListProbe phase-transition tests below.
+func probePhaseFixture() (
+	backup *veleroapi.Backup,
+	probeName string,
+	newRestore func() *v1beta1.Restore,
+) {
+	credName := "acm-credentials-schedule-20260101000000"
+	backup = completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	probeName = getValidKsRestoreName("r1", operatorListProbeNameSuffix+"-"+credName)
+	newRestore = func() *v1beta1.Restore {
+		return &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"}}
+	}
+	return backup, probeName, newRestore
+}
+
+func Test_reconcileOperatorListProbe_phaseTransitions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+
+	t.Run("New/InProgress keeps waiting", func(t *testing.T) {
+		probe := &veleroapi.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+			Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseInProgress},
+		}
+		restore := newRestore()
+		r := newSyncReconciler(t, restore, backup, probe)
+
+		res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+		if err != nil || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if res.RequeueAfter != pvcWaitInterval {
+			t.Fatalf("requeue=%v", res.RequeueAfter)
+		}
+		if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationRestoringList {
+			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+		}
+	})
+
+	t.Run("Failed sets Error and requeues", func(t *testing.T) {
+		probe := &veleroapi.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+			Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseFailed},
+		}
+		restore := newRestore()
+		r := newSyncReconciler(t, restore, backup, probe)
+
+		res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+		if err != nil || proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if res.RequeueAfter != failureInterval {
+			t.Fatalf("requeue=%v", res.RequeueAfter)
+		}
+		if restore.Status.Phase != v1beta1.RestorePhaseError {
+			t.Fatalf("phase=%s", restore.Status.Phase)
+		}
+	})
+}
+
+// Test_reconcileOperatorListProbe_phaseTransitions_completed is split out from
+// Test_reconcileOperatorListProbe_phaseTransitions to stay under the funlen limit.
+func Test_reconcileOperatorListProbe_phaseTransitions_completed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+
+	t.Run("Completed with no ConfigMap skips validation", func(t *testing.T) {
+		probe := &veleroapi.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+			Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseCompleted},
+		}
+		restore := newRestore()
+		r := newSyncReconciler(t, restore, backup, probe)
+
+		_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+		if err != nil || !proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
+			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+		}
+	})
+
+	t.Run("PartiallyFailed with a valid ConfigMap validates", func(t *testing.T) {
+		probe := &veleroapi.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+			Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhasePartiallyFailed},
+		}
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: "backup-ns"},
+			Data:       map[string]string{"schemaVersion": operatorInventorySchemaVersion, "operators": "[]"},
+		}
+		restore := newRestore()
+		r := newSyncReconciler(t, restore, backup, probe, cm)
+
+		_, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+		if err != nil || !proceed {
+			t.Fatalf("proceed=%v err=%v", proceed, err)
+		}
+		if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
+			t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+		}
+	})
+}
+
+func newInterceptedSyncReconciler(t *testing.T, funcs interceptor.Funcs, objects ...client.Object) *RestoreReconciler {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = veleroapi.AddToScheme(scheme)
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	return &RestoreReconciler{Client: interceptor.NewClient(base, funcs), Scheme: scheme}
+}
+
+func Test_reconcileOperatorListProbe_listBackupsErrorIsActionable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	restore := &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"}}
+	listErr := errors.New("etcd unavailable")
+	r := newInterceptedSyncReconciler(t, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*veleroapi.BackupList); ok {
+				return listErr
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}, restore)
+
+	res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
 	if res.RequeueAfter != failureInterval {
 		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.Phase != v1beta1.RestorePhaseError {
+		t.Fatalf("phase=%s", restore.Status.Phase)
+	}
+}
+
+func Test_reconcileOperatorListProbe_probeGetErrorIsActionable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	credName := "acm-credentials-schedule-20260101000000"
+	backup := completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	restore := &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"}}
+	getErr := errors.New("etcd unavailable")
+	r := newInterceptedSyncReconciler(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+		) error {
+			if _, ok := obj.(*veleroapi.Restore); ok {
+				return getErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}, restore, backup)
+
+	res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != failureInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.Phase != v1beta1.RestorePhaseError {
+		t.Fatalf("phase=%s", restore.Status.Phase)
+	}
+}
+
+func Test_reconcileOperatorListProbe_completedConfigMapReadErrorIsActionable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+	probe := &veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+		Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseCompleted},
+	}
+	restore := newRestore()
+	getErr := errors.New("etcd unavailable")
+	r := newInterceptedSyncReconciler(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+		) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return getErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}, restore, backup, probe)
+
+	res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != failureInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.Phase != v1beta1.RestorePhaseError {
+		t.Fatalf("phase=%s", restore.Status.Phase)
+	}
+}
+
+func Test_reconcileOperatorListProbe_unknownPhaseKeepsWaiting(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backup, probeName, newRestore := probePhaseFixture()
+	probe := &veleroapi.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: probeName, Namespace: "backup-ns"},
+		Status:     veleroapi.RestoreStatus{Phase: veleroapi.RestorePhaseFinalizing},
+	}
+	restore := newRestore()
+	r := newSyncReconciler(t, restore, backup, probe)
+
+	res, proceed, err := r.reconcileOperatorListProbe(ctx, restore, latestBackupStr)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != pvcWaitInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+}
+
+func Test_createOperatorListVeleroRestore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	restore := &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns", UID: "uid-1"}}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = veleroapi.AddToScheme(scheme)
+	r := &RestoreReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(restore).Build(),
+		Scheme: scheme,
+	}
+
+	if err := r.createOperatorListVeleroRestore(ctx, restore, "probe-1", "creds-backup-1"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	got := &veleroapi.Restore{}
+	if err := r.Get(ctx, client.ObjectKey{Name: "probe-1", Namespace: "backup-ns"}, got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Labels[operatorRestorePhaseLabel] != operatorRestorePhaseValidationValue {
+		t.Fatalf("labels=%v", got.Labels)
+	}
+	if got.Spec.BackupName != "creds-backup-1" {
+		t.Fatalf("backupName=%s", got.Spec.BackupName)
+	}
+	if len(got.Spec.IncludedNamespaces) != 1 || got.Spec.IncludedNamespaces[0] != "backup-ns" {
+		t.Fatalf("includedNamespaces=%v", got.Spec.IncludedNamespaces)
+	}
+	if len(got.Spec.IncludedResources) != 1 || got.Spec.IncludedResources[0] != "configmaps" {
+		t.Fatalf("includedResources=%v", got.Spec.IncludedResources)
+	}
+	if got.Spec.LabelSelector == nil ||
+		got.Spec.LabelSelector.MatchLabels[backupCredsClusterLabel] != v1beta1.HubRequiredOperatorsBackupLabelValue {
+		t.Fatalf("labelSelector=%+v", got.Spec.LabelSelector)
+	}
+	if got.Spec.ExistingResourcePolicy != veleroapi.PolicyTypeUpdate {
+		t.Fatalf("existingResourcePolicy=%s", got.Spec.ExistingResourcePolicy)
+	}
+	if got.Spec.RestorePVs == nil || *got.Spec.RestorePVs {
+		t.Fatalf("restorePVs=%v", got.Spec.RestorePVs)
+	}
+	owners := got.GetOwnerReferences()
+	if len(owners) != 1 || owners[0].Name != "r1" {
+		t.Fatalf("ownerReferences=%+v", owners)
+	}
+}
+
+func Test_reconcileOperatorValidation_syncModeIgnoresStaleClusterConfigMap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	credName := "acm-credentials-schedule-20260101000000"
+	backup := completedCredentialsBackup(credName, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	// A ConfigMap already sits on the cluster (e.g. leftover from an earlier
+	// attempt) but is not tied to the backup actually being synced.
+	staleCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: "backup-ns"},
+		Data:       map[string]string{"schemaVersion": operatorInventorySchemaVersion, "operators": "[]"},
+	}
+
+	restore := &v1beta1.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"},
+		Spec:       syncModeRestoreSpec(),
+	}
+	r := newSyncReconciler(t, restore, backup, staleCM)
+
+	_, proceed, err := r.reconcileOperatorValidation(ctx, restore)
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationPending {
+		t.Fatalf("expected sync mode to go through the probe path instead of trusting the stale ConfigMap, got %+v",
+			restore.Status.OperatorValidation)
+	}
+
+	veleroRestores := &veleroapi.RestoreList{}
+	if err := r.List(ctx, veleroRestores, client.InNamespace("backup-ns")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(veleroRestores.Items) != 1 {
+		t.Fatalf("expected a probe restore to be created, got %+v", veleroRestores.Items)
+	}
+}
+
+func Test_reconcileOperatorValidation_nonSyncTrustsClusterConfigMap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	latest := latestBackupStr
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: v1beta1.HubRequiredOperatorsConfigMapName, Namespace: "backup-ns"},
+		Data:       map[string]string{"schemaVersion": operatorInventorySchemaVersion, "operators": "[]"},
+	}
+	restore := &v1beta1.Restore{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"},
+		Spec:       v1beta1.RestoreSpec{VeleroCredentialsBackupName: &latest},
+	}
+	r := newSyncReconciler(t, restore, cm)
+
+	_, proceed, err := r.reconcileOperatorValidation(ctx, restore)
+	if err != nil || !proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if restore.Status.OperatorValidation.State != v1beta1.OperatorValidationSkipped {
+		t.Fatalf("state=%+v", restore.Status.OperatorValidation)
+	}
+
+	veleroRestores := &veleroapi.RestoreList{}
+	if err := r.List(ctx, veleroRestores, client.InNamespace("backup-ns")); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(veleroRestores.Items) != 0 {
+		t.Fatalf("expected no probe restore for a one-shot restore with an existing ConfigMap, got %+v",
+			veleroRestores.Items)
+	}
+}
+
+// erroringConfigMapGetClient wraps a fake client so Get on a ConfigMap fails
+// with err, letting tests reach operatorValidationError's call sites without a
+// real broken cluster.
+func erroringConfigMapGetClient(base client.WithWatch, err error) client.WithWatch {
+	return interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(
+			ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+		) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return err
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// Test_reconcileOperatorValidation_configMapReadErrorsAreActionable verifies
+// an unexpected ConfigMap read error (e.g. RBAC drift) surfaces as a clear
+// Error status instead of a silently-retried raw error (see operatorValidationError).
+func Test_reconcileOperatorValidation_configMapReadErrorsAreActionable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	latest := latestBackupStr
+	skip := skipRestoreStr
+	readErr := errors.New("etcd unavailable")
+
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = veleroapi.AddToScheme(scheme)
+
+	cases := []struct {
+		name string
+		spec v1beta1.RestoreSpec
+	}{
+		{"credentials skip", v1beta1.RestoreSpec{VeleroCredentialsBackupName: &skip}},
+		{"credentials latest, non-sync", v1beta1.RestoreSpec{VeleroCredentialsBackupName: &latest}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := &v1beta1.Restore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "backup-ns"}, Spec: tc.spec}
+			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(restore).Build()
+			r := &RestoreReconciler{Client: erroringConfigMapGetClient(base, readErr)}
+
+			res, proceed, err := r.reconcileOperatorValidation(ctx, restore)
+			if err != nil || proceed {
+				t.Fatalf("proceed=%v err=%v", proceed, err)
+			}
+			if res.RequeueAfter != failureInterval {
+				t.Fatalf("requeue=%v", res.RequeueAfter)
+			}
+			if restore.Status.Phase != v1beta1.RestorePhaseError {
+				t.Fatalf("phase=%s", restore.Status.Phase)
+			}
+			opVal := restore.Status.OperatorValidation
+			if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed {
+				t.Fatalf("operatorValidation=%+v", opVal)
+			}
+		})
+	}
+}
+
+func Test_operatorValidationFailureResult(t *testing.T) {
+	t.Parallel()
+	res := operatorValidationFailureResult()
+	if res.RequeueAfter != failureInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+}
+
+func Test_operatorValidationError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	restore := &v1beta1.Restore{Status: v1beta1.RestoreStatus{Phase: v1beta1.RestorePhaseStarted}}
+	res, proceed, err := operatorValidationError(ctx, restore, "list Velero backups", errors.New("forbidden"))
+	if err != nil || proceed {
+		t.Fatalf("proceed=%v err=%v", proceed, err)
+	}
+	if res.RequeueAfter != failureInterval {
+		t.Fatalf("requeue=%v", res.RequeueAfter)
+	}
+	if restore.Status.Phase != v1beta1.RestorePhaseError {
+		t.Fatalf("phase=%s", restore.Status.Phase)
+	}
+	opVal := restore.Status.OperatorValidation
+	if opVal == nil || opVal.State != v1beta1.OperatorValidationFailed {
+		t.Fatalf("operatorValidation=%+v", opVal)
+	}
+	if !strings.Contains(restore.Status.LastMessage, "list Velero backups") {
+		t.Fatalf("lastMessage=%q", restore.Status.LastMessage)
+	}
+
+	// A sync-mode restore gets EnabledWithErrors instead of Error (same behavior
+	// as every other failure path — see updateRestoreStatus).
+	syncRestore := &v1beta1.Restore{Spec: syncModeRestoreSpec()}
+	_, _, err = operatorValidationError(ctx, syncRestore, "list Velero backups", errors.New("boom"))
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if syncRestore.Status.Phase != v1beta1.RestorePhaseEnabledError {
+		t.Fatalf("phase=%s", syncRestore.Status.Phase)
 	}
 }
 
@@ -494,7 +1460,7 @@ func newOLMSubscription(name, ns, pkg, csv string) *unstructured.Unstructured {
 	}}
 }
 
-func newOLMCSV(name, ns, phase string, crds ...string) *unstructured.Unstructured {
+func newOLMCSV(name, ns string, crds ...string) *unstructured.Unstructured {
 	owned := make([]interface{}, 0, len(crds))
 	for i := range crds {
 		owned = append(owned, map[string]interface{}{"name": crds[i]})
@@ -510,7 +1476,7 @@ func newOLMCSV(name, ns, phase string, crds ...string) *unstructured.Unstructure
 			"displayName": "test",
 		},
 		"status": map[string]interface{}{
-			"phase": phase,
+			"phase": "Succeeded",
 		},
 	}
 	if len(owned) > 0 {
