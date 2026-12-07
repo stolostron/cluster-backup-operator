@@ -615,6 +615,12 @@ func setupGVRMappings() map[schema.GroupVersionResource]string {
 			Resource: "managedclusteraddons"}: "ManagedClusterAddOnList",
 		{Group: "addon.open-cluster-management.io", Version: "v1alpha1",
 			Resource: "clustermanagementaddons"}: "ClusterManagementAddOnList",
+		{Group: "operators.coreos.com", Version: "v1alpha1",
+			Resource: "subscriptions"}: "SubscriptionList",
+		{Group: "operators.coreos.com", Version: "v1alpha1",
+			Resource: "clusterserviceversions"}: "ClusterServiceVersionList",
+		{Group: "apiextensions.k8s.io", Version: "v1",
+			Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
 	}
 }
 
