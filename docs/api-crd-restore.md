@@ -49,6 +49,7 @@ spec:
 | `veleroCredentialsBackupName`      | string    | Name of the Velero backup for credentials. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `veleroManagedClustersBackupName`  | string    | Name of the Velero backup for managed clusters. Values: `latest`, `skip`, or a specific backup name. **Required.** |
 | `veleroResourcesBackupName`        | string    | Name of the Velero backup for resources. Values: `latest`, `skip`, or a specific backup name. **Required.** |
+| `ignoreOpValidation`               | boolean   | If true, skip required-operator preflight before creating Velero restores. Default: false. |
 
 ---
 
@@ -64,6 +65,8 @@ spec:
 | `veleroGenericResourcesRestoreName`| string    | Name of the Velero restore for generic resources. |
 | `veleroManagedClustersRestoreName` | string    | Name of the Velero restore for managed clusters. |
 | `veleroResourcesRestoreName`       | string    | Name of the Velero restore for resources. |
+| `veleroOperatorListRestoreName`    | string    | Velero restore used to fetch `acm-dr-required-operators` from the credentials backup. |
+| `operatorValidation`               | object    | Preflight outcome: `state` (`Passed`, `Failed`, `Skipped`, `Bypassed`, `Pending`, `RestoringList`), `message`, `missingOperators`, `backupName` (the credentials backup the check ran against). When credentials are `skip`, validation instead checks whatever `acm-dr-required-operators` ConfigMap is already on the cluster, which may not correspond to a known backup: a `Passed` result then records `backupName` as `n/a`, while a `Skipped` result (no ConfigMap, or an empty inventory) leaves `backupName` as whatever was previously recorded, which may be empty. When every backup selector is `skip`, validation does not run at all and `operatorValidation` may be absent even though `ignoreOpValidation` is false. For `syncRestoreWithNewBackups` restores, validation re-runs against each new credentials backup instead of only once. |
 
 ---
 

@@ -224,6 +224,11 @@ func (r *BackupScheduleReconciler) prepareForBackup(
 		}
 	}
 
+	if err := updateRequiredOperatorsConfigMap(ctx, r.Client, r.DynamicClient, backupSchedule.Namespace); err != nil {
+		log.FromContext(ctx).Error(err, "unable to refresh acm-dr-required-operators ConfigMap")
+		return err
+	}
+
 	return nil
 }
 

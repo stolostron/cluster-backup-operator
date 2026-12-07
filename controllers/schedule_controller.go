@@ -104,6 +104,10 @@ type BackupScheduleReconciler struct {
 //+kubebuilder:rbac:groups=velero.io,resources=backups,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups=velero.io,resources=backupstoragelocations,verbs=get;list;watch
 //+kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests,verbs=create;list;watch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;create;update;patch
+//+kubebuilder:rbac:groups="",resources=namespaces,verbs=list
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=subscriptions,verbs=get;list
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=get;list
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -115,8 +119,6 @@ func (r *BackupScheduleReconciler) Reconcile(
 	ctx context.Context,
 	req ctrl.Request,
 ) (ctrl.Result, error) {
-	scheduleLogger := log.FromContext(ctx)
-
 	// velero doesn't delete expired backups if they are in FailedValidation
 	// workaround and delete expired or invalid validation backups them now
 	cleanupExpiredValidationBackups(ctx, req.Namespace, r.Client)
@@ -162,72 +164,13 @@ func (r *BackupScheduleReconciler) Reconcile(
 			backupSchedule, v1beta1.SchedulePhasePaused, msg)
 	}
 
-	collisionMsg := ""
-	// enforce backup collision only if this schedule was NOT created now ( current time - creation > 5)
-	// in this case ignore any collisions since the user had initiated this backup
-	if len(veleroScheduleList.Items) > 0 &&
-		metav1.Now().Sub(veleroScheduleList.Items[0].CreationTimestamp.Time).Seconds() > 5 &&
-		backupSchedule.Status.Phase != "" &&
-		backupSchedule.Status.Phase != v1beta1.SchedulePhaseNew {
-		isThisTheOwner, lastBackup, err := scheduleOwnsLatestStorageBackups(ctx, r.Client, &veleroScheduleList.Items[0])
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !isThisTheOwner {
-			// Before declaring collision, check if this hub performed a
-			// managed-clusters restore after the foreign backup (DR failback).
-			// If so, this hub is the rightful active hub and the stale backups
-			// from the other hub should not cause a collision.
-			if thisHubRestoredAfterBackup(ctx, r.Client, &veleroScheduleList.Items[0], lastBackup) {
-				scheduleLogger.Info("Stale backups from another hub detected, " +
-					"but this hub performed a managed-clusters restore after " +
-					"the last foreign backup. Skipping collision.")
-			} else {
-				collisionMsg = fmt.Sprintf(BackupCollisionPhaseMsg,
-					lastBackup.GetName(),
-					lastBackup.GetLabels()[BackupScheduleClusterLabel],
-					veleroScheduleList.Items[0].GetLabels()[BackupScheduleClusterLabel],
-				)
-				scheduleLogger.Info(collisionMsg)
-			}
-		} else {
-			// check if an existing hub restore was created
-			// after this backup schedule and report a collision
-			_, collisionMsg = isRestoreHubAfterSchedule(ctx, r.Client, &veleroScheduleList.Items[0])
-		}
-		// add any missing labels and create any resources required by the backup and restore process
-		err = r.prepareForBackup(ctx, mapper, backupSchedule)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
+	if result, handled, err := r.handleBackupCollision(ctx, mapper, backupSchedule, veleroScheduleList); handled {
+		return result, err
 	}
 
-	if collisionMsg != "" {
-		// collision found
-		return updateBackupSchedulePhaseWhenPaused(ctx, r.Client, veleroScheduleList,
-			backupSchedule, v1beta1.SchedulePhaseBackupCollision, collisionMsg)
-	}
 	// no velero schedules, so create them
 	if len(veleroScheduleList.Items) == 0 {
-		clusterID, _ := getHubIdentification(ctx, r.Client)
-		err := r.initVeleroSchedules(ctx, mapper, backupSchedule, clusterID)
-		if err != nil {
-			msg := fmt.Errorf(FailedPhaseMsg+": %v", err) //nolint:staticcheck  // for capitalized err msg
-			scheduleLogger.Error(err, err.Error())
-			backupSchedule.Status.LastMessage = msg.Error()
-			backupSchedule.Status.Phase = v1beta1.SchedulePhaseFailed
-		} else {
-			backupSchedule.Status.LastMessage = NewPhaseMsg
-			backupSchedule.Status.Phase = v1beta1.SchedulePhaseNew
-		}
-		statusUpdateErr := r.Client.Status().Update(ctx, backupSchedule)
-		if err == nil { // Don't mask previous error
-			err = statusUpdateErr
-		}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: collisionControlInterval}, nil
+		return r.createInitialVeleroSchedules(ctx, mapper, backupSchedule)
 	}
 
 	// if any velero schedule is deleted manually, recreate them all to have the same backup due time
@@ -262,6 +205,105 @@ func (r *BackupScheduleReconciler) Reconcile(
 				backupSchedule.Name,
 			),
 		)
+	}
+	return ctrl.Result{RequeueAfter: collisionControlInterval}, nil
+}
+
+// handleBackupCollision enforces the backup-collision check (skipped for a just-created
+// schedule), refreshes resources required for backup, and reports a collision phase if one
+// is detected. handled=true means the caller must return (result, err) immediately.
+func (r *BackupScheduleReconciler) handleBackupCollision(
+	ctx context.Context,
+	mapper *restmapper.DeferredDiscoveryRESTMapper,
+	backupSchedule *v1beta1.BackupSchedule,
+	veleroScheduleList veleroapi.ScheduleList,
+) (ctrl.Result, bool, error) {
+	scheduleLogger := log.FromContext(ctx)
+
+	// enforce backup collision only if this schedule was NOT created now ( current time - creation > 5)
+	// in this case ignore any collisions since the user had initiated this backup
+	if len(veleroScheduleList.Items) == 0 ||
+		metav1.Now().Sub(veleroScheduleList.Items[0].CreationTimestamp.Time).Seconds() <= 5 ||
+		backupSchedule.Status.Phase == "" ||
+		backupSchedule.Status.Phase == v1beta1.SchedulePhaseNew {
+		return ctrl.Result{}, false, nil
+	}
+
+	isThisTheOwner, lastBackup, err := scheduleOwnsLatestStorageBackups(ctx, r.Client, &veleroScheduleList.Items[0])
+	if err != nil {
+		return ctrl.Result{}, true, err
+	}
+
+	collisionMsg := ""
+	if !isThisTheOwner {
+		// Before declaring collision, check if this hub performed a
+		// managed-clusters restore after the foreign backup (DR failback).
+		// If so, this hub is the rightful active hub and the stale backups
+		// from the other hub should not cause a collision.
+		if thisHubRestoredAfterBackup(ctx, r.Client, &veleroScheduleList.Items[0], lastBackup) {
+			scheduleLogger.Info("Stale backups from another hub detected, " +
+				"but this hub performed a managed-clusters restore after " +
+				"the last foreign backup. Skipping collision.")
+		} else {
+			collisionMsg = fmt.Sprintf(BackupCollisionPhaseMsg,
+				lastBackup.GetName(),
+				lastBackup.GetLabels()[BackupScheduleClusterLabel],
+				veleroScheduleList.Items[0].GetLabels()[BackupScheduleClusterLabel],
+			)
+			scheduleLogger.Info(collisionMsg)
+		}
+	} else {
+		// check if an existing hub restore was created
+		// after this backup schedule and report a collision
+		_, collisionMsg = isRestoreHubAfterSchedule(ctx, r.Client, &veleroScheduleList.Items[0])
+	}
+
+	// add any missing labels and create any resources required by the backup and restore process
+	if err := r.prepareForBackup(ctx, mapper, backupSchedule); err != nil {
+		if collisionMsg == "" {
+			return ctrl.Result{}, true, err
+		}
+		// A collision was already detected above: report it regardless of this error
+		// (e.g. a failed operator-inventory refresh) rather than returning early and
+		// leaving the existing Velero schedules active while the real collision goes
+		// unreported. The inventory refresh retries on the next reconcile.
+		scheduleLogger.Error(err, "prepareForBackup failed while a backup collision is pending")
+	}
+
+	if collisionMsg == "" {
+		return ctrl.Result{}, false, nil
+	}
+	// collision found
+	result, err := updateBackupSchedulePhaseWhenPaused(ctx, r.Client, veleroScheduleList,
+		backupSchedule, v1beta1.SchedulePhaseBackupCollision, collisionMsg)
+	return result, true, err
+}
+
+// createInitialVeleroSchedules creates the Velero schedules for a BackupSchedule that has
+// none yet.
+func (r *BackupScheduleReconciler) createInitialVeleroSchedules(
+	ctx context.Context,
+	mapper *restmapper.DeferredDiscoveryRESTMapper,
+	backupSchedule *v1beta1.BackupSchedule,
+) (ctrl.Result, error) {
+	scheduleLogger := log.FromContext(ctx)
+	clusterID, _ := getHubIdentification(ctx, r.Client)
+	err := r.initVeleroSchedules(ctx, mapper, backupSchedule, clusterID)
+	if err != nil {
+		msg := fmt.Errorf(FailedPhaseMsg+": %v", err) //nolint:staticcheck  // for capitalized err msg
+		scheduleLogger.Error(err, err.Error())
+		backupSchedule.Status.LastMessage = msg.Error()
+		backupSchedule.Status.Phase = v1beta1.SchedulePhaseFailed
+	} else {
+		backupSchedule.Status.LastMessage = NewPhaseMsg
+		backupSchedule.Status.Phase = v1beta1.SchedulePhaseNew
+	}
+	statusUpdateErr := r.Client.Status().Update(ctx, backupSchedule)
+	if err == nil { // Don't mask previous error
+		err = statusUpdateErr
+	}
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: collisionControlInterval}, nil
 }
