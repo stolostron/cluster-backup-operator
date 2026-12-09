@@ -224,6 +224,13 @@ func (r *BackupScheduleReconciler) prepareForBackup(
 		}
 	}
 
+	if err := updateRequiredOperatorsConfigMap(ctx, r.Client, r.DynamicClient, backupSchedule.Namespace); err != nil {
+		// The operator inventory is an auxiliary, best-effort feature: a failure here
+		// (e.g. a transient API error, or an RBAC gap) must not block backup schedule
+		// creation or maintenance.
+		log.FromContext(ctx).Error(err, "unable to refresh acm-dr-required-operators ConfigMap")
+	}
+
 	return nil
 }
 
