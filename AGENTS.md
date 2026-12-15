@@ -63,7 +63,7 @@ Both `BackupSchedule` and `Restore` use phase fields to track state. Phase trans
 ## Coding Conventions
 
 ### Go Style
-- Go 1.25
+- Go 1.27
 - `goimports` for formatting
 - Structured logging: `log.FromContext(ctx).Info("message", "key", value)`
 - Error wrapping: use `fmt.Errorf("...: %w", err)` (not `github.com/pkg/errors` for new code)
@@ -95,8 +95,8 @@ Both `BackupSchedule` and `Restore` use phase fields to track state. Phase trans
 - Release branches also require Konflux build + Enterprise Contract checks
 
 ### Build and Dockerfile
-- **Dockerfile** — Used by Prow CI. Builder: `stolostron/builder:go1.25-linux`. `CGO_ENABLED=0`.
-- **Dockerfile.rhtap** — Used by Konflux. Builder: `registry.redhat.io/openshift/golang-builder:golang-builder-v1.26-rhel9` with FIPS (`GOEXPERIMENT=strictfipsruntime`). `CGO_ENABLED=1`. Includes Red Hat labels and LICENSE copy.
+- **Dockerfile** — Used by Prow CI. Builder: `stolostron/builder:go1.27-linux`. `CGO_ENABLED=0`.
+- **Dockerfile.rhtap** — Used by Konflux. Builder: `registry.redhat.io/openshift/golang-builder:golang-builder-v1.27-rhel9` with FIPS (`GOEXPERIMENT=strictfipsruntime`). `CGO_ENABLED=1`. Includes Red Hat labels and LICENSE copy.
 - Both Dockerfiles must copy the same source directories. If you add a new top-level package (like `pkg/`), add `COPY <dir>/ <dir>/` to **both** Dockerfiles.
 - Multi-arch builds (x86_64, ppc64le, s390x, arm64) are done by Konflux only.
 
