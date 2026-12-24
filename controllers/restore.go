@@ -247,10 +247,17 @@ func getLatestVeleroRestores(
 		currentRestoreNames[restore.Status.VeleroCredentialsRestoreName] = true
 	}
 
-	// If no current restores are tracked yet, return all restores
+	// If no current restores are tracked yet, return all restores except the operator-list probe
 	// (this happens during initial restore creation)
 	if len(currentRestoreNames) == 0 {
-		return veleroRestoreList.Items
+		latestRestores := make([]veleroapi.Restore, 0, len(veleroRestoreList.Items))
+		for i := range veleroRestoreList.Items {
+			if isOperatorValidationVeleroRestore(&veleroRestoreList.Items[i]) {
+				continue
+			}
+			latestRestores = append(latestRestores, veleroRestoreList.Items[i])
+		}
+		return latestRestores
 	}
 
 	// Build a set of base restore names (without -active suffix) to catch related restores
@@ -266,6 +273,9 @@ func getLatestVeleroRestores(
 	// Filter to include restores that are currently tracked OR match a base name
 	latestRestores := make([]veleroapi.Restore, 0, len(veleroRestoreList.Items))
 	for _, veleroRestore := range veleroRestoreList.Items {
+		if isOperatorValidationVeleroRestore(&veleroRestore) {
+			continue
+		}
 		restoreName := veleroRestore.Name
 		baseNameWithoutActive := strings.TrimSuffix(restoreName, "-active")
 		if currentRestoreNames[restoreName] || baseRestoreNames[baseNameWithoutActive] {
@@ -291,7 +301,16 @@ func setRestorePhase(
 		return restore.Status.Phase, cleanupOnEnabled
 	}
 
-	if veleroRestoreList == nil || len(veleroRestoreList.Items) == 0 {
+	// Operator-validation probe restores are owned by this ACM Restore but carry no
+	// hub data (see isOperatorValidationVeleroRestore); a restore whose only owned
+	// Velero Restore is a probe has not actually run yet and must not be reported
+	// as complete just because the probe filtered out of getLatestVeleroRestores
+	// below leaves nothing to check.
+	hasMainRestore := false
+	if veleroRestoreList != nil {
+		hasMainRestore = mainVeleroRestoreCount(*veleroRestoreList) > 0
+	}
+	if !hasMainRestore {
 		if isSkipAllRestores(restore) {
 			restore.Status.Phase = v1beta1.RestorePhaseFinished
 			restore.Status.LastMessage = fmt.Sprintf(noopMsg, restore.Name)

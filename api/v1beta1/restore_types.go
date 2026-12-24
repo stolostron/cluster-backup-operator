@@ -183,6 +183,50 @@ type RestoreSpec struct {
 	// namespaces of the same name.
 	// +optional
 	NamespaceMapping map[string]string `json:"namespaceMapping,omitempty"`
+
+	// IgnoreOpValidation skips pre-restore validation that required operators
+	// recorded on the primary hub are installed on this cluster. Use only when
+	// you accept the risk of a partial restore (Velero skips CRs whose CRDs are
+	// not served). Default false.
+	// +optional
+	IgnoreOpValidation bool `json:"ignoreOpValidation,omitempty"`
+}
+
+// HubRequiredOperatorsConfigMapName is the ConfigMap that lists OLM operators
+// the primary hub had installed when the credentials backup was taken.
+const HubRequiredOperatorsConfigMapName = "acm-dr-required-operators"
+
+// HubRequiredOperatorsBackupLabelValue is the value for label
+// cluster.open-cluster-management.io/backup on that ConfigMap so it is
+// included in the credentials backup and not treated as cluster-activation data.
+const HubRequiredOperatorsBackupLabelValue = "acm-dr-operators"
+
+// OperatorValidationState summarizes operator preflight on the restore hub.
+type OperatorValidationState string
+
+const (
+	OperatorValidationPending       OperatorValidationState = "Pending"
+	OperatorValidationRestoringList OperatorValidationState = "RestoringList"
+	OperatorValidationPassed        OperatorValidationState = "Passed"
+	OperatorValidationSkipped       OperatorValidationState = "Skipped"
+	OperatorValidationFailed        OperatorValidationState = "Failed"
+	OperatorValidationBypassed      OperatorValidationState = "Bypassed"
+)
+
+// OperatorValidationStatus records operator preflight for this ACM Restore.
+type OperatorValidationStatus struct {
+	// State is the current outcome of operator validation.
+	// +optional
+	State OperatorValidationState `json:"state,omitempty"`
+	// BackupName is the Velero credentials backup whose operator list was used.
+	// +optional
+	BackupName string `json:"backupName,omitempty"`
+	// Message is a human-readable summary for operators and support.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// MissingOperators lists packages that were required but not satisfied.
+	// +optional
+	MissingOperators []string `json:"missingOperators,omitempty"`
 }
 
 // RestoreStatus defines the observed state of Restore
@@ -204,6 +248,14 @@ type RestoreStatus struct {
 	// yet.
 	// +kubebuilder:validation:Optional
 	VeleroCredentialsRestoreName string `json:"veleroCredentialsRestoreName,omitempty"`
+	// VeleroOperatorListRestoreName is the Velero Restore that recovers only the
+	// acm-dr-required-operators ConfigMap before the main hub restore runs.
+	// +kubebuilder:validation:Optional
+	VeleroOperatorListRestoreName string `json:"veleroOperatorListRestoreName,omitempty"`
+	// OperatorValidation records pre-restore checks against operators listed by
+	// the primary hub. Empty until validation runs.
+	// +optional
+	OperatorValidation *OperatorValidationStatus `json:"operatorValidation,omitempty"`
 	// Phase is the current lifecycle phase of the ACM Restore (aggregated from Velero restore progress and sync mode).
 	// One of: Started, Running, Finished, FinishedWithErrors, Error, Unknown, Enabled, EnabledWithErrors.
 	// +kubebuilder:validation:Optional

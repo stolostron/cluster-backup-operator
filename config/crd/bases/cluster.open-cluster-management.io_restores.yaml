@@ -249,6 +249,13 @@ spec:
                       type: object
                     type: array
                 type: object
+              ignoreOpValidation:
+                description: |-
+                  IgnoreOpValidation skips pre-restore validation that required operators
+                  recorded on the primary hub are installed on this cluster. Use only when
+                  you accept the risk of a partial restore (Velero skips CRs whose CRDs are
+                  not served). Default false.
+                type: boolean
               includedNamespaces:
                 description: |-
                   velero option - IncludedNamespaces is a slice of namespace names to include objects
@@ -476,6 +483,29 @@ spec:
                   type: string
                 nullable: true
                 type: array
+              operatorValidation:
+                description: |-
+                  OperatorValidation records pre-restore checks against operators listed by
+                  the primary hub. Empty until validation runs.
+                properties:
+                  backupName:
+                    description: BackupName is the Velero credentials backup whose
+                      operator list was used.
+                    type: string
+                  message:
+                    description: Message is a human-readable summary for operators
+                      and support.
+                    type: string
+                  missingOperators:
+                    description: MissingOperators lists packages that were required
+                      but not satisfied.
+                    items:
+                      type: string
+                    type: array
+                  state:
+                    description: State is the current outcome of operator validation.
+                    type: string
+                type: object
               phase:
                 description: |-
                   Phase is the current lifecycle phase of the ACM Restore (aggregated from Velero restore progress and sync mode).
@@ -496,6 +526,11 @@ spec:
                 description: |-
                   VeleroManagedClustersRestoreName is the name of the Velero Restore object created to restore managed-cluster
                   activation resources. Empty if veleroManagedClustersBackupName was set to "skip" or a restore was not created yet.
+                type: string
+              veleroOperatorListRestoreName:
+                description: |-
+                  VeleroOperatorListRestoreName is the Velero Restore that recovers only the
+                  acm-dr-required-operators ConfigMap before the main hub restore runs.
                 type: string
               veleroResourcesRestoreName:
                 description: |-

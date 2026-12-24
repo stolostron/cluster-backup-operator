@@ -35,6 +35,7 @@ import (
 	certsv1 "k8s.io/api/certificates/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -177,10 +178,13 @@ var _ = BeforeSuite(func() {
 	mgr, err := ctrl.NewManager(testEnv.Config, ctrl.Options{Scheme: scheme.Scheme})
 	Expect(err).ToNot(HaveOccurred())
 
+	kubeClient, err := kubernetes.NewForConfig(testEnv.Config)
+	Expect(err).ToNot(HaveOccurred())
+
 	// Register our backup/restore controllers with the manager
 	// Each controller uses the mock discovery and dynamic clients for testing
 	err = (&RestoreReconciler{
-		KubeClient:      nil,
+		KubeClient:      kubeClient,
 		Client:          mgr.GetClient(),
 		Scheme:          mgr.GetScheme(),
 		DiscoveryClient: fakeDiscovery,
@@ -615,6 +619,12 @@ func setupGVRMappings() map[schema.GroupVersionResource]string {
 			Resource: "managedclusteraddons"}: "ManagedClusterAddOnList",
 		{Group: "addon.open-cluster-management.io", Version: "v1alpha1",
 			Resource: "clustermanagementaddons"}: "ClusterManagementAddOnList",
+		{Group: "operators.coreos.com", Version: "v1alpha1",
+			Resource: "subscriptions"}: "SubscriptionList",
+		{Group: "operators.coreos.com", Version: "v1alpha1",
+			Resource: "clusterserviceversions"}: "ClusterServiceVersionList",
+		{Group: "apiextensions.k8s.io", Version: "v1",
+			Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
 	}
 }
 

@@ -376,6 +376,13 @@ func createACMRestore(name string, ns string) *ACMRestoreHelper {
 				Name:      name,
 				Namespace: ns,
 			},
+			Spec: v1beta1.RestoreSpec{
+				// these fixtures predate operator validation and exercise restore
+				// orchestration, not the validation gate; envtest has no OLM/Velero
+				// backend to ever complete the operator-list probe, so leaving
+				// validation enabled here would hang every one of them
+				IgnoreOpValidation: true,
+			},
 		},
 	}
 }

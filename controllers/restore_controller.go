@@ -98,10 +98,15 @@ type RestoreReconciler struct {
 //+kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=restores/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=restores/finalizers,verbs=update
 //+kubebuilder:rbac:groups=velero.io,resources=backups,verbs=get;list
-//+kubebuilder:rbac:groups=velero.io,resources=restores,verbs=get;list;watch;create;update
+//+kubebuilder:rbac:groups=velero.io,resources=restores,verbs=get;list;watch;create;update;delete
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=velero.io,resources=backupstoragelocations,verbs=get;list;watch
 //+kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests,verbs=create;list;watch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=delete,resourceNames=acm-dr-required-operators
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=subscriptions,verbs=get;list
+//+kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=get;list
+//+kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -257,6 +262,23 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, r.Client.Status().Update(ctx, restore)
 	}
 
+	if restore.Spec.IgnoreOpValidation {
+		ensureOperatorValidationBypassed(restore)
+	}
+
+	if operatorValidationShouldRun(restore) {
+		opResult, proceed, opErr := r.reconcileOperatorValidation(ctx, restore)
+		if opErr != nil {
+			return ctrl.Result{}, opErr
+		}
+		if statusErr := r.Client.Status().Update(ctx, restore); statusErr != nil {
+			return ctrl.Result{}, errors.Wrap(statusErr, "unable to update restore operator validation status")
+		}
+		if !proceed {
+			return opResult, nil
+		}
+	}
+
 	if restore.Spec.CleanupBeforeRestore != v1beta1.CleanupTypeNone &&
 		restore.Status.Phase == "" {
 		// update state only at the very beginning
@@ -273,7 +295,11 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	isValidSync, msg := isValidSyncOptions(restore)
 	sync := isValidSync && restore.IsPhaseEnabled()
 	isPVCStep := isPVCInitializationStep(restore, veleroRestoreList)
-	initRestoreCond := len(veleroRestoreList.Items) == 0 || sync
+	// Operator-validation probe restores are owned by this ACM Restore too (see
+	// createOperatorListVeleroRestore), so they show up in veleroRestoreList once
+	// validation has created one. They are not a data restore, so a restore whose
+	// only owned Velero Restore is a probe must still be treated as not-yet-started.
+	initRestoreCond := mainVeleroRestoreCount(veleroRestoreList) == 0 || sync
 
 	initOrPVC := initRestoreCond || isPVCStep
 	var noNewVeleroRestoreCreated bool
@@ -299,7 +325,7 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 
 		if mustwait {
-			restore.Status.Phase = v1beta1.RestorePhaseStarted
+			restore.Status.Phase = phaseAfterWait(restore)
 			restore.Status.LastMessage = waitmsg
 			if updErr := r.Client.Status().Update(ctx, restore); updErr != nil {
 				return ctrl.Result{}, errors.Wrap(updErr, waitmsg)
@@ -631,6 +657,32 @@ func (backups mostRecent) Less(i, j int) bool {
 	return backups[j].Status.StartTimestamp.Before(backups[i].Status.StartTimestamp)
 }
 
+// mainVeleroRestoreCount counts the Velero restores owned by this ACM Restore,
+// excluding operator-validation probe restores (see isOperatorValidationVeleroRestore),
+// which exist to validate required operators and never carry hub data.
+func mainVeleroRestoreCount(veleroRestoreList veleroapi.RestoreList) int {
+	count := 0
+	for i := range veleroRestoreList.Items {
+		if !isOperatorValidationVeleroRestore(&veleroRestoreList.Items[i]) {
+			count++
+		}
+	}
+	return count
+}
+
+// phaseAfterWait returns the Restore phase to record when Reconcile must wait and retry
+// (e.g. for a PVC, or for operator validation to catch up to a newer backup) before
+// creating any Velero restores this cycle. An already-Enabled sync restore must stay
+// Enabled: IsPhaseEnabled() gates whether the next reconcile still treats it as an
+// ongoing sync, and downgrading it to Started would stall the restore for an extra
+// cycle even once the wait condition clears.
+func phaseAfterWait(restore *v1beta1.Restore) v1beta1.RestorePhase {
+	if restore.IsPhaseEnabled() {
+		return restore.Status.Phase
+	}
+	return v1beta1.RestorePhaseStarted
+}
+
 // areTrackedRestoresMissing checks if any tracked Velero restore is missing from the cluster
 func areTrackedRestoresMissing(
 	restore *v1beta1.Restore,
@@ -672,34 +724,11 @@ func (r *RestoreReconciler) initVeleroRestores(
 ) (bool, string, error, bool) {
 	restoreLogger := log.FromContext(ctx)
 
-	restoreOnlyManagedClusters := false
-	if sync {
-		newBackupsAvailable := isNewBackupAvailable(ctx, r.Client, restore, Resources) ||
-			isNewBackupAvailable(ctx, r.Client, restore, Credentials)
-
-		if newBackupsAvailable {
-			restoreLogger.Info(
-				"new backups available to sync with for this restore",
-				"name", restore.Name,
-				"namespace", restore.Namespace,
-			)
-		} else if restore.Status.VeleroManagedClustersRestoreName == "" &&
-			*restore.Spec.VeleroManagedClustersBackupName == latestBackupStr {
-			// check if the managed cluster resources were not restored yet
-			// allow that now
-			restoreOnlyManagedClusters = true
-		} else {
-			// check if any tracked restore is missing from the cluster
-			trackedRestoresMissing := areTrackedRestoresMissing(restore, veleroRestoreList)
-			if !trackedRestoresMissing {
-				return false, "", nil, true
-			}
-			restoreLogger.Info(
-				"tracked Velero restore(s) missing, will recreate",
-				"name", restore.Name,
-				"namespace", restore.Namespace,
-			)
-		}
+	restoreOnlyManagedClusters, noNewRestoreNeeded := r.resolveRestoreOnlyManagedClusters(
+		ctx, restore, sync, veleroRestoreList,
+	)
+	if noNewRestoreNeeded {
+		return false, "", nil, true
 	}
 
 	// loop through resourceTypes to create a Velero restore per type
@@ -723,79 +752,110 @@ func (r *RestoreReconciler) initVeleroRestores(
 		return false, "", nil, false
 	}
 
+	if operatorValidationBackupMismatch(restore, veleroRestoresToCreate) {
+		// A new credentials backup completed between operator validation's own Backup
+		// List and the List retrieveRestoreDetails just did independently - the backup
+		// about to be restored here was never validated. Clear the stale Passed/Skipped
+		// result so operatorValidationShouldRun re-validates next reconcile: for a
+		// non-sync restore, a Passed/Skipped status otherwise ends validation for good
+		// and this wait would never clear.
+		restore.Status.OperatorValidation = nil
+		waitMsg := "newer credentials backup detected after operator validation; " +
+			"waiting for the next validation cycle"
+		return true, waitMsg, nil, false
+	}
+
+	return r.createPlannedVeleroRestores(ctx, restore, resKeys, veleroRestoresToCreate)
+}
+
+// resolveRestoreOnlyManagedClusters decides, for an ongoing sync, whether this reconcile
+// should only restore managed-cluster activation data (restoreOnlyManagedClusters) or needs
+// no new Velero restore at all (noNewRestoreNeeded - the caller must then return early with
+// noNewVeleroRestore=true). For a restore that isn't an ongoing sync, it always returns
+// restoreOnlyManagedClusters=false, noNewRestoreNeeded=false.
+func (r *RestoreReconciler) resolveRestoreOnlyManagedClusters(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	sync bool,
+	veleroRestoreList *veleroapi.RestoreList,
+) (restoreOnlyManagedClusters bool, noNewRestoreNeeded bool) {
+	restoreLogger := log.FromContext(ctx)
+
+	// A restore phase of Enabled/EnabledWithErrors does not always mean a restore cycle
+	// actually ran: operator validation can set EnabledWithErrors (see
+	// failOperatorValidation) on the very first reconcile, before any data has been
+	// restored. IsPhaseEnabled() (and so sync, computed from it) can't tell that apart
+	// from a genuine prior Enabled cycle, so treat "sync" as meaningful here only once
+	// there is concrete evidence a restore cycle actually happened.
+	hadPriorRestoreCycle := restore.Status.VeleroCredentialsRestoreName != "" ||
+		restore.Status.VeleroResourcesRestoreName != "" ||
+		restore.Status.VeleroManagedClustersRestoreName != "" ||
+		restore.Status.VeleroGenericResourcesRestoreName != ""
+
+	if !sync || !hadPriorRestoreCycle {
+		return false, false
+	}
+
+	newBackupsAvailable := isNewBackupAvailable(ctx, r.Client, restore, Resources) ||
+		isNewBackupAvailable(ctx, r.Client, restore, Credentials)
+
+	if newBackupsAvailable {
+		restoreLogger.Info(
+			"new backups available to sync with for this restore",
+			"name", restore.Name,
+			"namespace", restore.Namespace,
+		)
+		return false, false
+	}
+
+	if restore.Status.VeleroManagedClustersRestoreName == "" &&
+		*restore.Spec.VeleroManagedClustersBackupName == latestBackupStr {
+		// check if the managed cluster resources were not restored yet
+		// allow that now
+		return true, false
+	}
+
+	// check if any tracked restore is missing from the cluster
+	if !areTrackedRestoresMissing(restore, veleroRestoreList) {
+		return false, true
+	}
+	restoreLogger.Info(
+		"tracked Velero restore(s) missing, will recreate",
+		"name", restore.Name,
+		"namespace", restore.Namespace,
+	)
+	return false, false
+}
+
+// createPlannedVeleroRestores creates the Velero restore for each planned resource type and
+// tracks their names on restore.Status.
+func (r *RestoreReconciler) createPlannedVeleroRestores(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	resKeys []ResourceType,
+	veleroRestoresToCreate map[ResourceType]*veleroapi.Restore,
+) (bool, string, error, bool) {
 	newVeleroRestoreCreated := false
 	anyVeleroCreateFailed := false
 
 	// now create the restore resources and start the actual restore
 	for resKey := range resKeys {
-
 		key := resKeys[resKey]
-
-		restoreObj := veleroRestoresToCreate[key]
 		if veleroRestoresToCreate[key] == nil {
 			// this type of backup is not restored now
 			continue
 		}
-		if key == Credentials || key == ResourcesGeneric {
-			// if restoring the resources but not the managed clusters,
-			// do not restore activation resources
-			req := &metav1.LabelSelectorRequirement{}
-			req.Key = backupCredsClusterLabel
-			req.Operator = "NotIn"
-			req.Values = []string{ClusterActivationLabel}
 
-			addRestoreLabelSelector(restoreObj, *req)
-		}
-
-		isCredsClsOnActiveStep := updateLabelsForActiveResources(restore, key, veleroRestoresToCreate)
-		err := r.Create(ctx, veleroRestoresToCreate[key], &client.CreateOptions{})
-
-		if err != nil {
-			if !k8serr.IsAlreadyExists(err) {
-				anyVeleroCreateFailed = true
-				// log the error only if it is not an already exists error
-				restoreLogger.Info(
-					fmt.Sprintf("unable to create Velero restore for restore %s:%s, error:%s",
-						veleroRestoresToCreate[key].Namespace, veleroRestoresToCreate[key].Name,
-						err.Error()),
-				)
-			}
-
-			if k8serr.IsAlreadyExists(err) && key == Credentials {
-				restore.Status.VeleroCredentialsRestoreName = veleroRestoresToCreate[key].Name
-			}
-			if k8serr.IsAlreadyExists(err) && key == ResourcesGeneric {
-				restore.Status.VeleroGenericResourcesRestoreName = veleroRestoresToCreate[key].Name
-			}
-		} else {
+		created, createFailed, mustWait, waitMsg := r.createSingleVeleroRestore(ctx, restore, key, veleroRestoresToCreate)
+		if created {
 			newVeleroRestoreCreated = true
-			r.Recorder.Eventf(
-				restore,
-				nil,
-				v1.EventTypeNormal,
-				"VeleroRestoreCreated",
-				"CreateRestore",
-				"Velero restore created: %s", veleroRestoresToCreate[key].Name,
-			)
-			switch key {
-			case ManagedClusters:
-				restore.Status.VeleroManagedClustersRestoreName = veleroRestoresToCreate[key].Name
-			case Credentials:
-				restore.Status.VeleroCredentialsRestoreName = veleroRestoresToCreate[key].Name
-			case Resources:
-				restore.Status.VeleroResourcesRestoreName = veleroRestoresToCreate[key].Name
-			case ResourcesGeneric:
-				restore.Status.VeleroGenericResourcesRestoreName = veleroRestoresToCreate[key].Name
-
-			}
 		}
-		// check if needed to wait for pvcs to be created before the app data is restored
-		if isCredsClsOnActiveStep {
-			if shouldWait, waitMsg := processRestoreWait(ctx, r.Client,
-				veleroRestoresToCreate[key].Name, restore.Namespace); shouldWait {
-				// some PVCs were not created yet, wait for them
-				return true, waitMsg, nil, false
-			}
+		if createFailed {
+			anyVeleroCreateFailed = true
+		}
+		if mustWait {
+			// some PVCs were not created yet, wait for them
+			return true, waitMsg, nil, false
 		}
 	}
 
@@ -807,6 +867,79 @@ func (r *RestoreReconciler) initVeleroRestores(
 	// without non-AlreadyExists failures — cleanup runs setRestorePhase / post-restore work.
 	noNewVeleroRestore := !newVeleroRestoreCreated && !anyVeleroCreateFailed
 	return false, "", nil, noNewVeleroRestore
+}
+
+// recordVeleroRestoreName tracks the Velero restore name for resourceType on restore.Status.
+func recordVeleroRestoreName(restore *v1beta1.Restore, key ResourceType, name string) {
+	switch key {
+	case ManagedClusters:
+		restore.Status.VeleroManagedClustersRestoreName = name
+	case Credentials:
+		restore.Status.VeleroCredentialsRestoreName = name
+	case Resources:
+		restore.Status.VeleroResourcesRestoreName = name
+	case ResourcesGeneric:
+		restore.Status.VeleroGenericResourcesRestoreName = name
+	}
+}
+
+// createSingleVeleroRestore creates the Velero restore for a single planned resource type,
+// tracking its name on restore.Status and signaling whether the caller must wait for PVCs.
+func (r *RestoreReconciler) createSingleVeleroRestore(
+	ctx context.Context,
+	restore *v1beta1.Restore,
+	key ResourceType,
+	veleroRestoresToCreate map[ResourceType]*veleroapi.Restore,
+) (created, createFailed, mustWait bool, waitMsg string) {
+	restoreLogger := log.FromContext(ctx)
+	restoreObj := veleroRestoresToCreate[key]
+
+	if key == Credentials || key == ResourcesGeneric {
+		// if restoring the resources but not the managed clusters,
+		// do not restore activation resources
+		req := &metav1.LabelSelectorRequirement{}
+		req.Key = backupCredsClusterLabel
+		req.Operator = "NotIn"
+		req.Values = []string{ClusterActivationLabel}
+
+		addRestoreLabelSelector(restoreObj, *req)
+	}
+
+	isCredsClsOnActiveStep := updateLabelsForActiveResources(restore, key, veleroRestoresToCreate)
+	err := r.Create(ctx, restoreObj, &client.CreateOptions{})
+
+	if err != nil {
+		if !k8serr.IsAlreadyExists(err) {
+			createFailed = true
+			// log the error only if it is not an already exists error
+			restoreLogger.Info(
+				fmt.Sprintf("unable to create Velero restore for restore %s:%s, error:%s",
+					restoreObj.Namespace, restoreObj.Name, err.Error()),
+			)
+		}
+
+		if k8serr.IsAlreadyExists(err) && (key == Credentials || key == ResourcesGeneric) {
+			recordVeleroRestoreName(restore, key, restoreObj.Name)
+		}
+	} else {
+		created = true
+		r.Recorder.Eventf(
+			restore,
+			nil,
+			v1.EventTypeNormal,
+			"VeleroRestoreCreated",
+			"CreateRestore",
+			"Velero restore created: %s", restoreObj.Name,
+		)
+		recordVeleroRestoreName(restore, key, restoreObj.Name)
+	}
+	// check if needed to wait for pvcs to be created before the app data is restored
+	if isCredsClsOnActiveStep {
+		if shouldWait, wMsg := processRestoreWait(ctx, r.Client, restoreObj.Name, restore.Namespace); shouldWait {
+			return created, createFailed, true, wMsg
+		}
+	}
+	return created, createFailed, false, ""
 }
 
 // for an activation phase update restore labels to include activation resources
